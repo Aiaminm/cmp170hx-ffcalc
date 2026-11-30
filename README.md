@@ -4,6 +4,8 @@
 
 > **熔丝烧写物理不可逆，错误目标值最坏导致整卡报废。** 计划、核验与烧写的每一道断言都必须真实成立；数据须交叉核对（`verify` / `sim` / 外部读行工具 / 另一张已知好卡），任一不符即停止。烧写执行的风险由操作者承担。
 
+> **核心与存储堆严格遵守出厂屏蔽值**：`*_disable` 只许在 `*_defective` 之上加，不许往下清。开出厂标为坏的模块换不来算力与显存，实测得到的是 GSP 起不来加熔丝宏毒态（`docs/BURNING.md` §13）。
+
 ## 依赖
 
 - Python ≥ 3.6（分析端可完全离线）
@@ -138,7 +140,8 @@ FF 记录决定资源集合（可用 FBP/GPC/TPC/PES/ROP-L2、NVLink、SYS_PIPE�
 - **行 26 是一个自洽性检查**：三块 die 的行 26 里每个置位的 bit 都能被表里已定位（或已列为别名）的位段解释——bit 0..7 是 `gpc_defective` 的别名之一（那块 GPC5 判死的卡在这里是 `0x20`）、bit 16..27 是 `fbp_defective`、bit 28..31 是那个 24 位成对掩码的低 4 位。源文档列为"含义未证"的 row26 bit28/29 就是这么来的：8 分区卡的 FBP0 判死 ⇒ 成对两位为 `11`，10 分区卡的 FBP0/1 都好 ⇒ 高半字为 0。别名候选里若某个窗口与已唯一定位的字段共用 bit，`defmap` 会单独标出来（两个 option word 不会读同一个熔丝位，所以那个候选最不可能），而不是把它和别的候选并列。
 - **只含 option words 的快照不能判别**：`ffscan.sh FFROWS=0`（忙卡）写出的快照没有出厂行。这种快照不会被当成"全零阵列"（那会把"没读到"错报成"不在硬行里"），而是被排除并在表头点名；若整批都没有出厂行，`defmap` 直接 `FAIL`。
 - **四个寄存器一份判断**：`fbp_defective` 是 12 位掩码，`fbpa`/`fbio`/`rop_l2_defective` 是 24 位、每个 FBP 占两位（FBP i = bit 2i、2i+1）。实测三张卡三者都折算回同一个 FBP 集合，故 `report` 用它做免费的快照自检；不等值时打印 `CROSS-CHECK FAILS`（`samples/blog_card_example.json` 的 fbio/rop_l2 就不是成对编码，该样本只能按 `fbp_defective` 读容量）。
-- **目标值清掉判死块的 disable 位不再出计划，而是 `REFUSED`（rc=2）**，`--allow-hard-floor` 显式放行。放行后的实测后果：`STATUS_OPT_FBP` 会跟随 `OPT_DISABLE`（影子寄存器不等于硅片还在），容量仍是硬天花板，且该卡 GSP-RM 起不来（`PTOP_GFW_BOOT=0x1`、`gsp_riscv_status=0`）。潜力一律按 `target | defective` 折算（FB 与 SM 两侧都是），所以 `--set fbp_disable=0x0` 在 10 活 2 死的卡上报 80 GiB，不再报 96 GiB。
+- **存储堆严格遵守屏蔽值**：`*_disable` 只能是 `*_defective` 的超集，方向唯一。FF 记录能往活分区上再加 disable，不能把判死分区读成活的；清判死位换不来显存，实测还会把熔丝宏带进半完成毒态——每上电都停在 `CMD_SENSE`，窗口作废且带内没有稳定退路（本卡恰好有一份能通过该步的低一档 vBIOS，纯属运气；`docs/BURNING.md` §13）。核心侧同理：`gpc`/`tpc`/`pes` 的判死位不是配额。
+- **目标值清掉判死块的 disable 位不再出计划，而是 `REFUSED`（rc=2）**，`--allow-hard-floor` 显式放行。放行后的实测后果：`STATUS_OPT_FBP` 会跟随 `OPT_DISABLE`（影子寄存器不等于硅片还在），容量仍是硬天花板，且该卡 GSP-RM 起不来（`PTOP_GFW_BOOT=0x1`、`gsp_riscv_status=0`）。同一实验的完整往返（宏进毒态、`CMD_SENSE` 每发必停、靠恰好可用的低一档 vBIOS 才拿回窗口、烧 5 条回退）见 `docs/BURNING.md` §13。潜力一律按 `target | defective` 折算（FB 与 SM 两侧都是），所以 `--set fbp_disable=0x0` 在 10 活 2 死的卡上报 80 GiB，不再报 96 GiB。
 - **RIR 是唯一能盖住硬行的机制**：8 行 × 每行两条 16-bit 记录 = 16 槽，`rec = (abs_bit << 2) | (value << 1) | 1`，`abs_bit = 行*32 + 位`；记录把主阵列该位的**读数**替换成 value，双向都可以（把已烧成 1 的位读成 0 也行）。`rir` 命令只做纯解码。本 bench 的 8 GB SKU 卡由外部工具读出为 rows 0–6 全 `0xffffffff`、row7 `0xffff0923` ⇒ 16 槽全部耗尽（`0x0923` = 出厂在 `row18:bit8` 强制 1 的记录，与该卡 row18/row19 仅差 bit8 互为印证）。一个硬行位一条记录 ⇒ 这张卡的 64 GiB 天花板没有任何可写入口，与"我们不打算碰 RIR"是两条独立的理由。10 GB SKU 的槽位读数外部报告为全空，本 bench 未读过，故只按"可能但未证"记录。
 
 ## 媒体引擎与 MIG（默认解锁，`--no-mig` 跳过）
@@ -187,7 +190,7 @@ FF 记录决定资源集合（可用 FBP/GPC/TPC/PES/ROP-L2、NVLink、SYS_PIPE�
 |---|---|---|
 | `FAIL: <快照路径>: …` | 2 | 快照不可信（行号越界、值超 32 位、JSON 不完整、同行双值）。文件未被修改；修正后重跑或重新采集 |
 | `REFUSED: ff_rows is empty / covers only …`（gen） | 2 | FF 快照不全，未写出计划；走「FF 行读取不可用时的处置」 |
-| `REFUSED: … clears FBP … that fbp_defective marks dead …`（gen） | 2 | 目标值低于硬行天花板：硬行位 FF 记录够不到，影子寄存器会跟着目标变、显存不会在。确认要做该实验则 `--allow-hard-floor` |
+| `REFUSED: … clears FBP … that fbp_defective marks dead …`（gen） | 2 | 目标值低于硬行天花板：硬行位 FF 记录够不到，影子寄存器会跟着目标变、显存不会在。确认要做该实验则 `--allow-hard-floor`；放行后的实测后果见 `docs/BURNING.md` §13 |
 | `FAIL: no snapshot in this run carries factory rows …`（defmap） | 2 | 传进来的快照只有 option words（`FFROWS=0` 的忙卡读数就是这种），没有出厂行就没有判别力；带行的快照或 `mergeff` 补行后重跑 |
 | `FAIL: line N …`（rir） | 2 | RIR 读数解析不了（不是 8 行的行读数、一行两个值、行数超出）；槽位数是有分量的结论，宁可拒绝也不半读 |
 | `SKIPPED (FF rows not read)`（scan 表格） | 1 | 同上，dump 已保存，补行后重跑 |
@@ -225,6 +228,7 @@ FFPROBE <字段名> <寄存器物理地址> <32bit值>      # 熔丝行行名形
 - 采集过的三张卡：两张 80 GiB 潜力（10 FBP，124 SM / 108 SM），一张 64 GiB 封顶（`defective 0x2d`）；defective 底线全部读到，option word 映射与研究数据一致。
 - 硬行位置由本仓库自己的三张快照独立重算得到（`defmap`，非外部报告转抄）：`fbp_defective` = 行26 bit16..27 唯一解；`pes_defective` = 行34 bit20..行36 bit11 唯一解；`tpc_gpc2/4/5` 各一个偏移；`gpc`/`tpc_gpc7` 与 `fbpa`/`fbio`/`rop_l2` 互为别名。三块 die 的"两份不等值"行号完全相同（21 行：18、48–80 偶数、84、86、94），而 `CRC_STATUS` 仍是 `0x55`——"每个出厂行都有等值副本"在这 21 行上不成立。
 - 清掉判死 FBP 的 disable 位实测：`STATUS_OPT_FBP` 跟随 `OPT_DISABLE`（读数与计划一致），但容量仍是硬天花板，且该卡 GSP-RM 停在 booter 取指（`PTOP_GFW_BOOT=0x1`、`gsp_riscv_status=0`）。所以"影子读数对上了"不是容量类计划的成功判据。
+- 同一实验的完整往返（`GPU-b6b9f653…`，`docs/BURNING.md` §13）：影子宣告 10 分区、硅片 8 分区时，`CMD_SENSE` 重锁的整条 sense/latch 走不完——`EFP_STATUS` 0→1 而 `FUSECTRL` 停在 `0`（另一次 `0xBADF510E`），宏半完成，只能彻底断电；等待上限 2 s→20 s 无区别。根因是几何过宣告，vBIOS 档位只决定这一发恰好能不能过：本卡恰好存在显存低一档的 vBIOS 且恰好那一档能通过，换上后同一条 SENSE 走完，随即烧 5 条回退记录（行 330–334）恢复出厂几何。没有可通过的档位时，该相位没有带内退路。**核心与存储，不要开出厂标为坏的模块。**
 - RIR：外部工具对本 bench 8 GB SKU 卡读出 rows 0–6 全 `0xffffffff`、row7 `0xffff0923`（16 槽耗尽，`0x0923` 为出厂 `row18:bit8` 强制 1 的记录，与该卡 row18/row19 仅差 bit8 相互印证）。本仓库不读也不写 RIR，只保留纯解码；槽位编号的低/高半字先后次序未定，故输出必附原始行字。
 - 烧写闭环：一张卡 17 条记录（行 304–320），`CMD_PROGRAM=2` 确认（瞬时 `0xE00C0000`）、空白行读 0、CRC 自动重算（烧后仍 `0x55`）、冷启动 `BOOT0=0x170000a1`、潜力全部落地。细节与断言清单见 `docs/BURNING.md`。
 - 两卡当前状态：512 行快照齐全、计划 0 记录、`IFF_RECORD=0x01fb01e8`、`CRC=0x55`、`EFP=1`、`DIS_PROGRAM=0`、`PRIV_MASK=PLM_FUSE_WDATA=0xffffffff`、`GFW_BOOT=0x3FF`。

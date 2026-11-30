@@ -4,6 +4,8 @@
 
 > 三道闸缺一不可：`ffcalc verify`（UUID / fingerprint / 回放）、burntool 的离线核验（行占用、old 值、重编码、FF 范围）、烧写现场逐行回读对快照。任何一道不满足即停止，不允许绕过。
 
+> **计算核心与存储堆：不要开出厂标为坏的模块。** `*_DEFECTIVE` 是硅片结论、住在出厂硬行，FF 记录够不到；清掉判死 GPC/TPC/PES/FBP 的 disable 位换不来算力与显存，实测会把熔丝宏带进半完成毒态——每上电停在同一发 `CMD_SENSE`，卡起不来也烧不动，且未必有带内退路（§13）。
+
 ## 1. 熔丝阵列地址空间
 
 | 行区间 | 性质 |
@@ -33,7 +35,7 @@ bits[15:6] = 16-bit 块号   bits[31:16] = 块的新值
 
 | 寄存器 | BAR0 偏移 | 健康态读数 / 说明 |
 |---|---|---|
-| `FUSECTRL` | `0x820000` | 命令/状态。状态 = bits[20:16]，IDLE=4（`0xE0040000`）；命令 = 低 5 位直写 |
+| `FUSECTRL` | `0x820000` | 命令/状态。状态 = bits[20:16]，IDLE=4（`0xE0040000`）；命令 = 低 5 位直写。宏半完成毒态下它不落到 `0xBADFxxxx` 而是停在 `0`（state=0，既非 IDLE 也非锁死标记），见 §13 |
 | `FUSEADDR` | `0x820004` | 行号锁存；读写行之前写入，结束后恢复原值 |
 | `FUSEDATA` | `0x820008` | **只读**数据口；向它写记录会静默丢失 |
 | `FUSEWDATA` | `0x82000c` | 记录写入口，PROGRAM 之前写这里 |
@@ -42,7 +44,7 @@ bits[15:6] = 16-bit 块号   bits[31:16] = 块的新值
 | `FUSEDEBUG` | `0x820060` | 必须为 0。bit1 = RWL，文献记为 RIR 宏选择位（为 1 时读到的行是 RIR 的 8 行而非主阵列；该后果本仓库未复现，判据按整字必须为 0 执行）。置这一位是**写**操作，故 words 通道不读 RIR |
 | `FUSE_DEBUGCTRL_PLM` | `0x820054` | 外部报告称 `0xff`；本 bench 读 `0x33`。`FUSEDEBUG` 的 PLM 影子（只影响写权限，不改 bit1 的"必须为 0"判据），故仅作信息，不参与任何判据 |
 | `CRC_STATUS` | `0x820070` | `0x55` = 链 CRC 健康；烧写后仍为 `0x55`，CRC 由控制器自动重算 |
-| `EFP_STATUS` | `0x820078` | 1 |
+| `EFP_STATUS` | `0x820078` | 1。控制行派生、`DSOV=0` 也无法 shadow 的字（外部拆解），唯一把它带回 1 的命令是 `CMD_SENSE` |
 | `DIS_PROGRAM` | `0x82007c` | 0；为 1 表示编程被禁止 |
 | `DSOV_STATUS` | `0x820084` | 写窗口内 = 0；驱动在场时 = 1（同一字在 floorsweep 文献里叫 `FUSE_DIS_SW_OVR`） |
 | `IFF_SW_FUSING` | `0x820088` | 写 1 使一条 IFF 记录在本次启动生效 |
@@ -56,7 +58,7 @@ bits[15:6] = 16-bit 块号   bits[31:16] = 块的新值
 |---|---|---|
 | `CMD_READ` | 1 | 读 `FUSEDATA`；未烧行读 `0x00000000` |
 | `CMD_PROGRAM` | 2 | 烧一条记录；瞬时状态 `0xE00C0000`（state=3），随后回 IDLE |
-| `CMD_SENSE` | 3 | 重新解析 OTP→影子，保留 DSOV；冷启动或 PEX_RST 之后第一步执行 |
+| `CMD_SENSE` | 3 | 重新解析 OTP→影子，保留 DSOV；冷启动或 PEX_RST 之后第一步执行。整条 sense/latch（含 floorsweep）一起重新锁存，不是只刷新目标影子字 |
 
 `PEX_RST`（冷启动或平台复位脉冲）使卡重新解析 FF 记录，效果等同完整冷启动，是烧写后免断电的复核手段。
 
@@ -75,6 +77,10 @@ FUSECTRL idle ∧ ¬poisoned ∧ FUSEDEBUG = 0 ∧ CRC_STATUS = 0x55 ∧ EFP_STA
 ∧ SBFE_SHADOW = 0 ∧ WDATA_WR_SECURE = 0 ∧ PLM_FUSE_WDATA = 0xffffffff
 ```
 
+判据是纯读的，覆盖的是"入口状态合法"，不覆盖"宏能走完 sense/latch"：`CMD_READ` 不触发 sense/latch，全部行读得出来不等于 `CMD_SENSE` 能过（§13）。
+
+判据是纯读的，只覆盖"入口状态合法"，不覆盖"宏能走完 sense/latch"：`CMD_READ` 不触发 sense/latch，全部行读得出来不等于 `CMD_SENSE` 能过（§13）。
+
 `DSOV = 0` 单独不构成写窗口：清掉 DSOV 而 `PRIV_MASK` 未放开的近失状态下写入会被丢弃，必须连同权限位一起判定。烧写只允许在卡**从未被 PCIe 枚举**时进行（VFI/glitch 上电 + PEX_RST 脉冲，驱动未绑定）；已被枚举过的卡必须整机断电（不是 warm reboot）回到该状态。
 
 ## 5. 烧写流程
@@ -85,7 +91,7 @@ FUSECTRL idle ∧ ¬poisoned ∧ FUSEDEBUG = 0 ∧ CRC_STATUS = 0x55 ∧ EFP_STA
 2. **离线核验**（不碰卡）：`simulate(plan, dump)` 必须 0 错误——记录重编码、行占用、`old` 与快照回放一致、目标行空白、行号在 FF 池内。输入文件本身必须可解析；计划缺 `burn` 或快照任一行非法（行号越界、值超 32 位、同一行两个值、JSON 不完整）即 `REFUSED`，且文件未被修改。
 3. **`YES` 确认**，位于警告与离线核验之后。
 4. **窗口判据**（§4 未授权状态）复检，控制器不得处于锁死。
-5. **`CMD_SENSE`**，完成后 `DSOV` 仍必须为 0。
+5. **`CMD_SENSE`**，完成后 `DSOV` 仍必须为 0、`FUSECTRL` 必须回 IDLE；宏未走完时以 rc=3 中止（§7、§13）。
 6. **现场逐行对快照**：计划涉及的每一行 `CMD_READ` 回读必须与 `dump["ff_rows"]` 一致。
 7. **`arm`**：写 `SBFE_SHADOW=0`、`WDATA_WR_SECURE=0`，断言 §4 授权状态全部成立。
 8. **逐条 `program_row`**：断言已授权 → 目标行读 0 → 锁行校验 → 写 `FUSEWDATA` → `CMD_PROGRAM` → 等 IDLE（≤10 s）→ 回读必须等于记录值。目标行已恰好等于该记录值（上次中断已烧成）时原样跳过，因此中断后重跑同一计划是安全的。
@@ -109,6 +115,10 @@ FUSECTRL idle ∧ ¬poisoned ∧ FUSEDEBUG = 0 ∧ CRC_STATUS = 0x55 ∧ EFP_STA
 4. 锁死未清除前不得重试 `CMD_PROGRAM`。
 
 `burntool` 在每一步检测锁死并以 rc=3 中止，消息中给出上述指引。断点续烧安全：已达目标值的行会被跳过。
+
+第二类停法：`FUSECTRL` 停在 `0`（state=0）而不是 `0xBADFxxxx`，`EFP_STATUS` 已为 1 而状态字不再更新——宏停在半完成。这种读数不在 `0xBADF` 前缀里，处置相同：停止读、彻底断电、重新进窗口先 `CMD_SENSE` 再评估（成因见 §13）。
+
+断电只清除这个状态，不消除成因。FF 内容不变时，下一次上电的 `CMD_SENSE` 停在同一处：每上电一次就作废一次窗口，而 `CMD_SENSE` 是每上电必经动作，绕不开。这种锁死没有稳定的带内退路，§13 记录的出口是本卡恰好有一份能通过该步的低一档 vBIOS。
 
 ## 8. 熔丝决定的量与运行时决定的量
 
@@ -173,11 +183,45 @@ chain1 的三个 floorsweep 位段——`blk8[15:11]`（5 × NVDEC）、`blk9[2]
 - 两卡当前状态：512 行快照齐全，`plans/*.burn.json` 为 0 记录（潜力已全部落地）；`GPU-38bbb4b3…` 124 SM / `fc497d01b8255867`，`GPU-85b20be7…` 108 SM / `3ab5093e8f9f78b5`（该卡 `gpc_disable = gpc_defective = 0x20`，即一个 GPC 由硅片缺陷限制）。
 - `tpc_gpc3/6_disable` 的 **status 层读 0x1、fused 层读 0x0**，两张卡一致。两层不一致说明该位当前不是由熔丝决定；fused 层已为 0，向这两个位补烧记录不会改变 status 读数。
 - 硬行侧基线（三张卡）：`*_DEFECTIVE` 的位置用 `defmap` 从快照重算，`fbp_defective` = 行26 bit16..27 唯一解，`pes_defective` = 行34 bit20..行36 bit11 唯一解；三块 die 的"两份不等值"行号完全相同（21 行：18、48–80 偶数、84、86、94），`CRC_STATUS` 同时仍为 `0x55`。`fbpa`/`fbio`/`rop_l2_defective` 是每个 FBP 两位的编码，折算后与 `fbp_defective` 逐位一致（三张卡都是），所以四寄存器一份判断可当快照自检用。
-- 显存容量的两条实测边界：`GPU-b6b9f653…`（8 GB SKU，`fbp_defective = 0x2d`）64 GiB 是硅片限制，FF 记录无从改动；把该行 disable 位清掉后 `STATUS_OPT_FBP` 跟着目标变成 0x1f，但 `PTOP_GFW_BOOT` 读 `0x1`、`gsp_riscv_status` 为 0（GSP-RM 停在 booter 取指），冷启动仍是 64 GiB。**影子读数通过不是容量类计划的成功判据。**
+- 显存容量的两条实测边界：`GPU-b6b9f653…`（8 GB SKU，`fbp_defective = 0x2d`）64 GiB 是硅片限制，FF 记录无从改动；把该行 disable 位清掉后 `STATUS_OPT_FBP` 跟着目标变成 0x1f，但 `PTOP_GFW_BOOT` 读 `0x1`、`gsp_riscv_status` 为 0（GSP-RM 停在 booter 取指），冷启动仍是 64 GiB。**影子读数通过不是容量类计划的成功判据。** 该位段一次完整往返（含宏进毒态与回退）见 §13。
 - 同卡 RIR 由外部工具读出为 rows 0–6 全 `0xffffffff`、row7 `0xffff0923`：16 个槽位全部耗尽，`0x0923` 解出行18 bit8 强制 1，与该卡 row18/row19 仅差 bit8 互为印证。一个硬行位需一条记录 ⇒ 该卡的天花板在本卡上没有可写入口。本仓库不读也不写该宏（切换读多路器要写 `FUSEDEBUG` bit1）。
 - 复核（卡上有负载时）：`FORCE=1 FFROWS=0` 在负载卡上能拿到新的寄存器读数（探针打印完读数后以 `-EAGAIN` 退出、不常驻），但拿不到行读数——快照里的 512 行因此是上次采集的。两卡的 option word 与上次逐字相同（熔丝读数幂等再确认）。`FUSE_DEBUGCTRL` 读 `0x0`：读多路器指向主阵列，快照里的行就是主阵列的行。`FUSE_DEBUGCTRL_PLM` 两块 die 都读 `0x33`（外部 dump 记 `0xff`）：它是写权限侧的影子，不参与任何判据。
 
-## 13. 速查
+## 13. 存储堆严格遵守屏蔽值（`GPU-b6b9f653…` 往返实录）
+
+**规则：计算核心与存储堆，不要开出厂标为坏的模块。** `*_disable` 只能是 `*_defective` 的超集，方向唯一——FF 记录能往活模块上再加 disable，不能把判死模块读成活的。少烧一行只是少拿容量，多清一位可能把卡变成砖头。下面是清判死位的一次完整往返。
+
+**入场**（8 GB SKU，槽位 `0000:06:00.0`）：`fbp_defective = 0x2d`，`fbpa = fbio = rop_l2_defective = 0xcf3`，四个 disable 词逐位等于 defective。FF 池里已无"仅为 SKU 而关"的分区，想换容量只剩清判死位这一发。
+
+**烧写**：5 条记录，行 325–329（chain1 blk5/6/7/19/20，即四个 disable 词承载的全部块），`fbp_disable 0x2d→0x21`、`fbio`/`fbpa`/`rop_l2_disable 0xcf3→0xf0`。
+
+**记录层全部合格**：逐行回读等于记录；出厂行 0–221 零改动；`CRC_STATUS = 0x55`；`OPT_FBP_DISABLE = 0x21`、`STATUS_OPT_FBP = 0x21`——影子宣告 10 个分区。
+
+**后果一：GSP 起不来。** 冷启动报 `gpuWaitForGfwBootComplete_TU102: failed to wait for GFW_BOOT`：`PTOP_GFW_BOOT = 0x1`、`gsp_riscv_status = 0`，停在 booter 取指。原因就在几何上——影子宣告 10 分区，硅片只有 8 分区。显存仍是 64 GiB。
+
+**后果二：熔丝宏进毒态。** 传导链四步：
+
+1. 判死块的 disable 位被清，重载后的几何第一次把那几个堆当作存在——这是根因，问题在 FF 内容，不在时序；
+2. 每次上电必发的 `CMD_SENSE` 重新锁存整条 sense/latch（含 floorsweep），控制器便按这份 10 分区几何初始化存储堆；
+3. 该步不返回，宏停在半完成：控制字已更新（`EFP_STATUS` 0→1），状态字不再更新（`FUSECTRL` 由 `0xE0040000` 变 `0`，另一次直接是 `0xBADF510E`）；
+4. 只能彻底断电消除，而坑设在 `CMD_SENSE` 上 ⇒ 每次上电都停在同一发命令，窗口再也用不上。等待上限由 2 s 提到 20 s 无区别，不是超时太紧。
+
+**判据侧事实**：那几次上电的入口读数全是 `DSOV=0`、`SBFE=0`、`FUSEDEBUG=0`、`CRC=0x55`、`FUSECTRL=IDLE`，§4 判据 OPEN；烧写前对 5 行重发 `CMD_READ` 也全部正常。`CMD_READ` 不触发 sense/latch，"能读"与宏健康无关。宏是否走得完，只有 SENSE 之后读一次 `FUSECTRL` 才能判定。
+
+**天花板（动手前即可判定）**：`fbp_defective` 住在 row26 bit16..27，FF 记录编码 `(chain, block)`，任何 `(chain, block)` 都落不到硬行；唯一能改硬行读数的 RIR 在该 SKU 上 16 槽全满（§12）。所以这一发买不到显存，代价是 5 行熔丝、若干次上电，外加把卡置于"起不来也烧不了"的相位。
+
+**出口是本卡的运气，不是修复手段。** 换上一份显存低一档（1400 MHz 档）的 vBIOS 后，同一 FF 内容的同一条 `CMD_SENSE` 走完了（宏回 IDLE，§4/§5 断言全部成立），窗口重新可用；随后烧 5 条回退记录（行 330–334：`0x679f0141`、`0x98000181`、`0x006701c1`、`0x816804c1`、`0x06790501`），四个 disable 词重新等于 `*_DEFECTIVE`，回到 8 分区 64 GiB。
+
+这里没有"降到某档就必然过"的规律：vBIOS 档位只决定该步恰好能不能过，根因始终是几何过宣告。本卡恰好存在低一档的 vBIOS、且恰好那一档能通过，两个恰好缺一不可。换一块 die 或换一组屏蔽组合，可能连低一档也过不去——那时宏每上电都停在半完成，带内既起不来也烧不动，退路只剩离线刷 SPI，而该卡 RIR 无空槽，连"用 RIR 把硬行读数盖回去"都没有入口。**这类一发没有带内退路的操作，动手前要先确认自己有没有第二条 vBIOS。**
+
+**两点操作规则**：
+
+- 存储堆四个 disable 词必须同轮改同一组位。该轮按仓库的每 FBP 两位折算，`0x2d→0x21` 放出的是 FBP2/3，`0xcf3→0xf0` 放出的是 FBP0/5：四个字各自宣告 10 分区、并集 12 分区。`report` 的 `CROSS-CHECK` 只比对四个 `*_defective`，抓不到 disable 词之间的这种不一致。
+- `gen` 默认 `REFUSED` 这类目标值（`--allow-hard-floor` 才放行）。RIR 没有空槽时不要为显存去清判死位：收益恒为 0，风险是永久相位。
+
+**定位结论**：坑的位置已经清楚——`CMD_SENSE` 重锁后的几何，即按 `disable | defective` 折算的可用集合大于硅片集合。它可以预判，因而不是可修复：判据在烧前就能算出来，所以规则是别开，不是开了再想办法。
+
+## 14. 速查
 
 | 症状 | 原因 | 处置 |
 |---|---|---|
@@ -187,7 +231,8 @@ chain1 的三个 floorsweep 位段——`blk8[15:11]`（5 × NVDEC）、`blk9[2]
 | `DSOV=0` 但写入不生效 | `PRIV_MASK` / `PLM_FUSE_WDATA` 未放开（近失状态） | 不是可用窗口，重新冷启动 |
 | `FUSECTRL` 读 `0xBADFxxxx` | 命令失败，控制器锁死 | 停止读 → 断电冷启动 → `CMD_SENSE` 评估（§7） |
 | `FUSEDEBUG` 非 0 | 外部报告称 bit1（RWL）选择 RIR 宏，读到的是 RIR 的 8 行而非主阵列（该后果未复现） | §4 判据要求 `FUSEDEBUG=0`，不满足即不得烧写 |
-| 影子读数与计划一致，但显存没变、GSP-RM 起不来（`PTOP_GFW_BOOT=0x1`、`gsp_riscv_status=0`） | 目标值清掉了 `*_DEFECTIVE` 置位的块：`STATUS_OPT_*` 跟的是 `OPT_DISABLE`，硬行位 FF 记录够不到 | 不是烧写失败也不是可救状态：`defmap` / `report` 的 `[Hard rows]` 段核对天花板；`gen` 默认拒绝该目标（`--allow-hard-floor` 才放行）。实测发生在 8 GB SKU 卡（`fbp_disable == fbp_defective == 0x2d`）|
+| 影子读数与计划一致，但显存没变、GSP-RM 起不来（`PTOP_GFW_BOOT=0x1`、`gsp_riscv_status=0`） | 目标值清掉了 `*_DEFECTIVE` 置位的块：`STATUS_OPT_*` 跟的是 `OPT_DISABLE`，硬行位 FF 记录够不到 | 不是烧写失败也不是可救状态：`defmap` / `report` 的 `[Hard rows]` 段核对天花板；`gen` 默认拒绝该目标（`--allow-hard-floor` 才放行）。实测发生在 8 GB SKU 卡（`fbp_disable == fbp_defective == 0x2d`），完整往返见 §13 |
+| `CMD_SENSE` 不返回 IDLE：`FUSECTRL` 由 IDLE 变 `0`，或 `0xBADF510E`，同时 `EFP_STATUS` 由 0 变 1 | FF 内容宣告的几何包含判死堆，宏的 sense/latch 在该步走不完；vBIOS 档位只决定这一发恰好能不能过（§13） | 彻底断电；带内没有稳定退路——本卡靠恰好可用的低一档 vBIOS 才恢复窗口，没有可通过的档位时只剩离线刷 SPI。该状态下不得重试 `CMD_PROGRAM`，也不要把纯读判据 OPEN 当成窗口可用 |
 | `report` 报 `CROSS-CHECK FAILS` | 快照的 `fbpa`/`fbio`/`rop_l2_defective` 折算后与 `fbp_defective` 不等（三块实测 die 都等值，且都是每个 FBP 两位的编码） | 容量按 `fbp_defective` 读；查该快照是否混了两张卡或某寄存器读数被误映射 |
 | 默认计划里没有 NVJPG/OFA 位 | 快照缺 `OPT_*`/`STATUS_OPT_*` 对，或给了 `--no-mig` | 用当前采集表重跑 `ffscan.sh`；`--set` 不能绕过缺字，`--mig` 只解决 `--no-mig` |
 | 烧完某个 `STATUS_OPT_*` 仍非 0 | 该单元物理缺陷 | 非烧写失败，不得补烧 |
