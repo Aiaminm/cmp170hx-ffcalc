@@ -25,7 +25,7 @@
 | `rir 0x… ×8 \| --file 文件` | 解码外部读出的 RIR 宏并统计空槽（纯计算：本仓库不读也不烧 RIR） |
 | `burntool status --bdf …` | 写窗口判据（只读） |
 | `burntool burn plan.json --dump dump.json --bdf … [--rows 315] [--force] [--yes]` | 断言式烧写（`docs/BURNING.md` §5） |
-| `burntool swiff plan.json [--dump …] [--rows …]` | 把计划记录作为易失 IFF 熔丝应用于本次启动，冷启动即撤销（`docs/BURNING.md` §6，本仓库未在实卡执行过） |
+| `burntool swiff plan.json [--dump …] [--rows …]` | 把计划记录作为易失 IFF 熔丝应用于本次启动，冷启动即撤销（`docs/BURNING.md` §6；实测在本台架的卡上不生效） |
 
 常用参数：`--set fbp_disable=0x840` 钉目标值；`--only` / `--skip` 过滤字段（四个 FB 字段是一个判断的四种写法，要动就一起给：`--only fbp_disable,fbpa_disable,fbio_disable,rop_l2_disable`，只给 `fbp_disable` 的计划会被拒绝）；`--no-mig` 把媒体引擎三位退回出厂态；`--allow-hard-floor` 允许目标值低于出厂缺陷底线（默认拒绝，见「硬行与 RIR」）。
 
@@ -169,7 +169,7 @@ FF 记录决定资源集合（可用 FBP/GPC/TPC/PES/ROP-L2、NVLink、SYS_PIPE�
 只需全部能力与 Gen4 时使用默认范围即可；`--a100` 不是解锁的一部分，是换身份。它在默认计划之外追加：chain2 blk37（DEVIDA）`0x416A0942`、blk38（DEVIDB，VF id）`0x41EA0982`（熔丝编码 `device_id << 1`；真 A100 80GB PCIe 的两半是 `0x20B5` / `0x20F5`，本仓库卡出厂两半同为 `0x20C2`），`MAGIC_BITS_D` 整字 `0x00200000`，以及清八个计算块速率档的两条记录（chain2 blk78 整字 + blk79 低字节，值按 die 算，见下条）。外部报告只烧 DEVIDA 并把 DEVIDB 列为可选项（仅 vGPU 需要，且在刷完 vBIOS 之后），本仓库默认带上它以贴近真卡，`--skip pcie_devidb` 即回到报告的形态；两条速率记录用 `--skip rate_select` 去掉。
 
 - **启动门槛比较熔丝 device id 与 VBIOS device id**，因此改完熔丝必须刷对应 A100 80GB PCIe vBIOS（ROM 不需修改）；熔丝未改而直刷 A100 ROM 会被拒。
-- **计算块速率档：`--a100` 默认带上那两条记录。** 实测三块 die 的 `ss_ffma`/`ss_fmla16`/`ss_fmla32`/`ss_imla0..4` 读 `0x5`（1/32 档）、`ss_dp = 0x1`，而 `FEAT_READOUT_1 = 0`：今天跑满速靠的是驱动每次启动写入的易失覆盖 `feat_ovr_sm_spd_0(0x82381c)=0x88888888` / `feat_ovr_sm_spd_1(0x823820)=0x8`。那 8 个速率档在 FF 池里（chain2 `blk78` 整字 + `blk79` 低字节，2 行；定位过程与按卡记录见 [docs/BURNING.md](docs/BURNING.md) §8 末），烧完之后 `SS0`/`SS1` 不再需要覆盖就是满速档。换身份之后这件事从"可选"变成"必要"（原因见下条），所以 `--a100` 会带上这两条，`--skip rate_select` 去掉；不带 `--a100` 时它是 opt_in 字段，要自己写 `gen --set rate_select=0x0`。FP64 那一档不在其中：它的 undo 位在 column fuse 上，FF 记录改不到，只能继续用 `SS1` 的 dp 位覆盖。
+- **计算块速率档：`--a100` 默认带上那两条记录。** 未烧的卡实测三块 die 的 `ss_ffma`/`ss_fmla16`/`ss_fmla32`/`ss_imla0..4` 读 `0x5`（1/32 档）、`ss_dp = 0x1`，而 `FEAT_READOUT_1 = 0`：那时跑满速靠的是驱动每次启动写入的易失覆盖 `feat_ovr_sm_spd_0(0x82381c)=0x88888888` / `feat_ovr_sm_spd_1(0x823820)=0x8`。那 8 个速率档在 FF 池里（chain2 `blk78` 整字 + `blk79` 低字节，2 行；定位过程与按卡记录见 [docs/BURNING.md](docs/BURNING.md) §8 末），**本卡已实烧并实测**：无覆盖冷启动八个 `ss_*` 全读 `0`，`FEAT_READOUT_1` 读 `0x00000040`，只剩 FP64 那一位（bit6）——`SS0`/`SS1` 不再需要覆盖就是满速档。换身份之后这件事从"可选"变成"必要"（原因见下条），所以 `--a100` 会带上这两条，`--skip rate_select` 去掉；不带 `--a100` 时它是 opt_in 字段，要自己写 `gen --set rate_select=0x0`。FP64 那一档不在其中：它的 undo 位在 column fuse 上，FF 记录改不到，只能继续用 `SS1` 的 dp 位覆盖。
 - **换身份会连带撤掉主机侧那套易失解锁，刷 vBIOS 不会把它换回来。** 解锁程序的 SEC2 postbl 路径按 PCI device id `0x20C2`/`0x2082` 命中才动手，下面这些都在那道门槛之后，熔成 `0x20B5` 之后全部不再施加（显存容量不在其内：两张卡实测 81920 MiB 正常）：
     - **计算块速率**：八个速率选择子（`ss_ffma`/`ss_fmla16`/`ss_fmla32`/`ss_imla0..4`）回到熔丝那一档，即 1/32。**FP64 不含在这八项之内**，它是独立的 `ss_dp`，本轮带的两条记录管不到它（undo 位在 column fuse），所以 FP64 仍需 `SS1` 的 dp 位覆盖。
     - **每 GPC 的 `SM_RECONFIG`**：判式是 `STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR)`，驱动那一步写 `0x820a40+gpc*4 = 0xff`，把最后一项整族抵消。2026-12-01 台架只读探针实测该步生效（八个 GPC 全 `0xff`）。撤掉这一步之后 `RECONFIG` 自身还有没有内容，本仓库没测过（只读过带这一步的卡），所以这一项少几颗是未知数；那张卡当时比熔丝允许少的 8 颗（GPC0/2/6/7 各 bit0）另有来源，见 `docs/BURNING.md` §12，不能记在这一步头上。

@@ -83,11 +83,11 @@ A100_MAGIC_WARNING = (
 A100_RATE_WARNING = (
     "rate_select -> 0: two rows, chain2 blk78 whole and blk79's low byte, clear "
     "the eight compute-block rate selects (FFMA / FMLA16 / FMLA32 / IMLA0-4), "
-    "which read the 1/32 slot (0x5) on every die this repo has read. After this "
-    "the blocks run at what the fuse says rather than at what the host-side "
-    "override says for one boot, so these two rows are the persistent form of "
-    "feat_ovr_sm_spd_0 -- and they are not the whole rate story: FP64's own "
-    "select is a column fuse no FF record reaches, so ss_dp stays where it is. "
+    "which read the 1/32 slot (0x5) on every unburnt die this repo has read. "
+    "After this the blocks run at what the fuse says rather than at what the "
+    "host-side override says for one boot, so these two rows are the persistent "
+    "form of feat_ovr_sm_spd_0 -- and they are not the whole rate story: FP64's "
+    "own select is a column fuse no FF record reaches, so ss_dp stays where it is. "
     "blk79's high byte is die-private and stays put, which is why the record "
     "value is computed per card (docs/BURNING.md section 8). --skip rate_select "
     "leaves them fused and keeps paying the host-side step every boot"
@@ -358,9 +358,9 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
             "host-side override that keeps the compute blocks unthrottled is "
             "gated on the old id (0x%04x/0x%04x), so from the next cold boot the "
             "eight rate selects in chain2 blk78/79 decide again -- 0x5, the 1/32 "
-            "slot, on every die this repo has read. Either burn those two records "
-            "too, or widen the driver's id gate before the first cold boot after "
-            "this one" % (CMP_DEVID, 0x2082))
+            "slot, on every unburnt die this repo has read. Either burn those two "
+            "records too, or widen the driver's id gate before the first cold boot "
+            "after this one" % (CMP_DEVID, 0x2082))
 
     # Same reasoning for the media-engine rows: the plan file is a burn order,
     # and these three bits are the only ones in here whose payoff is not

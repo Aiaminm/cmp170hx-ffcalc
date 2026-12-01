@@ -356,13 +356,12 @@ def swiff_apply(rd, wr, records, rows=None, sleep=time.sleep,
     (start and last both that row), latch FUSEADDR to it, write the record to
     FUSEWDATA, then write IFF_SW_FUSING=1 to apply it, and restore FUSEADDR.
 
-    STATUS: never exercised on our hardware. The registers in the sequence have
-    all been read off both cards, and the sequence itself is tested against a
-    fake controller, but no IFF record has been applied on a real card from this
-    code yet -- so what the card does with the record (whether SM count, memory
-    size or link training follow it, as the recipe says they do) is the
-    recipe's claim, not a measurement, and the first person to run `burntool
-    swiff` is the one who verifies it.
+    STATUS: applied on one card of this bench, where it did nothing: the window
+    rows read back what they held before, IFF_SW_FUSING reads 0, and STATUS_OPT_*
+    does not move -- not even for a record that only switches off a partition that
+    was live. Whether the write reaches the array at all or sense/latch ignores the
+    volatile layer is unmeasured; the behavioural question needs CMD_PROGRAM
+    (docs/BURNING.md section 6).
     """
     problems = window_problems(rd)
     if problems:

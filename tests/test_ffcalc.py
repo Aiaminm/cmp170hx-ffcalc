@@ -13,7 +13,7 @@ from unittest import mock
 from ffcalc import (capture, cli, ffmacro, ffrecord, ffrows, hardrows, ingest,
                     rir)
 from ffcalc import dump as snapshot
-from ffcalc.analyze import analyze
+from ffcalc.analyze import analyze, runtime_state
 from ffcalc.dump import load_dump
 from ffcalc.generate import plan
 from ffcalc.optionmap import (BY_KEY, ENGINE_KEYS, ENGINE_PAIR_KEYS, FIELDS,
@@ -420,15 +420,40 @@ class TestRuntimeState(unittest.TestCase):
         self.rt = analyze(load_dump(SAMPLE))["runtime"]
 
     def test_compute_rate_is_runtime_not_fused(self):
-        self.assertTrue(self.rt["compute"]["full_rate_now"])
+        self.assertTrue(self.rt["compute"]["rate_full_now"])
+        self.assertFalse(self.rt["compute"]["fp64_throttled"])
         self.assertEqual(self.rt["compute"]["override"], [0x88888888, 0x8])
+        self.assertEqual(self.rt["compute"]["override_enabled"], 9)
         # 0x5 is the 1/32-rate select; ss_dp holds something else, so it is not
         # listed as throttled. The pool does carry these fields (chain2
-        # blk78/79/81, docs/BURNING.md section 8); they read throttled here
-        # because no card of ours has burned those records yet.
+        # blk78/79/81, docs/BURNING.md section 8); this sample is a card whose
+        # two rate records were never burnt, so they still read throttled.
         self.assertEqual(self.rt["compute"]["fused_throttled"],
                          ["ss_ffma", "ss_fmla16", "ss_fmla32", "ss_imla0",
-                          "ss_imla1", "ss_imla2", "ss_imla3", "ss_imla4"])
+                          "ss_imla1", "ss_imla2", "ss_imla3",
+                          "ss_imla4"])
+
+    def test_fp64_bit_does_not_make_the_compute_rate_throttled(self):
+        """FEAT_READOUT_1 0x40, measured on a card with chain2 blk78/79 burnt:
+        the eight rate fields are unthrottled, and the surviving bit is FP64's
+        own, which no FF record reaches."""
+        rt = runtime_state({"feat_readout_1": 0x40})["compute"]
+        self.assertTrue(rt["rate_full_now"])
+        self.assertTrue(rt["fp64_throttled"])
+        rt = runtime_state({"feat_readout_1": 0x016db6ed})["compute"]
+        self.assertFalse(rt["rate_full_now"])
+        self.assertTrue(rt["fp64_throttled"])
+
+    def test_only_the_override_enable_bits_count(self):
+        """0x13204046 / 0x2 is what this card reads with nothing overriding it:
+        value bits left over from power-on, no enable bit anywhere, so the fused
+        slot is what runs (docs/BURNING.md section 8)."""
+        rt = runtime_state({"feat_ovr_sm_spd_0": 0x13204046,
+                            "feat_ovr_sm_spd_1": 0x2})["compute"]
+        self.assertEqual(rt["override_enabled"], 0)
+        rt = runtime_state({"feat_ovr_sm_spd_0": 0x888888f8,
+                            "feat_ovr_sm_spd_1": 0x8})["compute"]
+        self.assertEqual(rt["override_enabled"], 9)
 
     def test_ecc_separates_the_fuse_from_this_boot(self):
         self.assertEqual(self.rt["ecc"]["fused"], 0)      # OPT_ECC_EN: not fused on
@@ -486,7 +511,7 @@ class TestRuntimeState(unittest.TestCase):
     def test_report_prints_the_runtime_section(self):
         rc, out = quiet(["report", SAMPLE])
         self.assertEqual(rc, 0)
-        for needle in ("[Runtime state", "no throttle bit set",
+        for needle in ("[Runtime state", "no compute-block throttle bit set",
                        "IFF window rows 488-507", "1728 MHz",
                        "speed selects reading 0x"):
             self.assertIn(needle, out)

@@ -3,7 +3,7 @@ import os
 import sys
 
 from . import ffrows, hardrows, ingest, rir
-from .analyze import SS_THROTTLED, analyze
+from .analyze import OVR_FIELDS, SS_THROTTLED, analyze
 from .dump import (BadSnapshot, atomic_write_json, load_dump, load_plan,
                    update_rows)
 from .generate import plan
@@ -157,21 +157,28 @@ def _print_runtime(rep):
     c = rt.get("compute")
     if c:
         if c["read"]:
-            print("  compute: FEAT_READOUT_1=0x%08x -> %s"
-                  % (c["readout"], "no throttle bit set"
-                     if c["full_rate_now"] else "throttle bits set"))
+            print("  compute: FEAT_READOUT_1=0x%08x -> %s%s"
+                  % (c["readout"],
+                     "no compute-block throttle bit set"
+                     if c["rate_full_now"]
+                     else "compute-block throttle bits set",
+                     ", FP64 throttled" if c["fp64_throttled"] else ""))
         else:
             print("  compute: FEAT_READOUT_1 not read")
-        if None not in (c["override"][0], c["override"][1]):
-            print("    feature-override SS0/SS1 = 0x%08x / 0x%08x: volatile, "
-                  "rewritten every boot by the driver-side unlocker"
-                  % (c["override"][0], c["override"][1]))
+        if c["override_enabled"] is not None:
+            print("    feature-override SS0/SS1 = 0x%08x / 0x%08x: volatile, %d "
+                  "of %d fields carry an enable bit -> %s"
+                  % (c["override"][0], c["override"][1], c["override_enabled"],
+                     OVR_FIELDS,
+                     "the fused slots decide" if not c["override_enabled"] else
+                     "all nine are overridden"
+                     if c["override_enabled"] == OVR_FIELDS
+                     else "only those fields are overridden"))
         if c["fused_throttled"]:
-            print("    speed selects reading 0x%x (%s) while the blocks above "
-                  "are unthrottled: the feature-override island is holding "
-                  "them; the fused value is burnt in the pool (chain2 blk78/79, "
-                  "see docs/BURNING.md section 8) and no card here has burned "
-                  "it yet"
+            print("    speed selects reading 0x%x (%s): this card's two records "
+                  "are not burnt, so chain2 blk78/79 still hold the factory "
+                  "slot and only the override island keeps the blocks "
+                  "unthrottled (docs/BURNING.md section 8)"
                   % (SS_THROTTLED, ", ".join("%s=0x%x" % (k, v) for k, v in
                                              sorted(c["fused"].items())
                                              if k in c["fused_throttled"])))
@@ -496,13 +503,15 @@ def _print_media(rep):
         # Scoped to the floorsweep route on purpose: what is inert here is the
         # CTRL_OPT_* path guarded by FUSE_EN_SW_OVERRIDE. The 0x8238xx feature
         # override island (compute rate, ECC, geometry) is a different
-        # mechanism, is written by the host unlocker every boot, and is
-        # emphatically not inert -- see the [Runtime state] section.
+        # mechanism, and whether it is holding anything this boot is a separate
+        # reading -- the [Runtime state] section's SS0/SS1 enable bits, not this
+        # one. Host-side writes to it need the burn window like anything else.
         print("  floorsweep override (CTRL_OPT_*): %s (FUSE_EN_SW_OVERRIDE=0x%x,"
               " DSOV/FUSE_DIS_SW_OVR 0x820084=0x%x) -> %s"
               % ("INERT" if sw["dead"] else "available", sw["en"], sw["dsov"],
                  "FF records are the only lever for these bits (the 0x8238xx "
-                 "feature-override island is a separate mechanism and is live)"
+                 "feature-override island is a separate mechanism; see "
+                 "[Runtime state] for what it covers this boot)"
                  if sw["dead"]
                  else "volatile CTRL_OPT_* writes may work, but they do not "
                       "survive a reset"))

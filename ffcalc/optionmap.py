@@ -185,9 +185,10 @@ FIELDS = [
     # the field width keeps it, which is why the record differs per card.
     # opt_in (never a default target) but part of what `--a100` asks for, since
     # that change is what makes the fused value decisive (see A100_TARGETS). Two
-    # rows, never burned here yet (docs/BURNING.md section 8), and FP64's own
-    # select is a column fuse no FF record reaches, so this can never be the
-    # whole rate story.
+    # rows, burned once here now (this card's rows 335/336: on a cold boot with no
+    # override the eight ss_* words read 0, docs/BURNING.md section 8), and FP64's
+    # own select is a column fuse no FF record reaches, so this can never be the
+    # whole rate story -- FEAT_READOUT_1 keeps exactly its bit (bit6, 0x40) set.
     OptionField("rate_select", "NV_FUSE_OPT_SM_SPEED_SELECT",
                 2, 78 * 16, 24, "rate", "",
                 "eight compute-block rate selects; --set rate_select=0x0 "

@@ -5,10 +5,22 @@ from .optionmap import (BY_KEY, ENGINES, FIELDS, FF_ROW_MAX, FF_ROW_MIN,
                         TOTAL_SYS_PIPE, BYTES_PER_FBP, popcount)
 
 # Speed-select readout that the community register table labels the 1/32-rate
-# slot. Our unlocked cards read 0x5 in these words while the feature-override
-# island reports no throttle, which is the evidence that the FF pool does not
-# govern the effective rate: it only holds the factory setting.
+# slot. Our unlocked cards read 0x5 in these words because the feature-override
+# island masks the fused slot; with the override off, the fused value is what
+# runs, which is what burning chain2 blk78/79 changes (docs/BURNING.md section 8).
 SS_THROTTLED = 0x5
+# FEAT_READOUT_1 bit 6: the FP64 select's own throttle bit. FP64's select is a
+# column fuse, so this bit is set on every card of ours no matter what the FF
+# pool says, and FEAT_READOUT_1 only answers "is the compute rate throttled"
+# once it is taken out (a card with the two rate records burnt reads 0x40).
+FP64_THROTTLE_BIT = 0x40
+# One override enable per throttled field: bit 3 of each 4-bit group of
+# FEAT_OVR_SM_SPD_0 (the eight rate fields) and of FEAT_OVR_SM_SPD_1 (FP64).
+# The value bits only count where the enable is set, so the pair of words
+# answers "how many fields does the host override right now"; on a bare cold
+# boot all nine reads 0 and the fused slot decides.
+OVR_ENABLE_MASK = 0x88888888
+OVR_FIELDS = 9
 # NV_PTIMER GSP/firmware boot progress: every step done reads 0x3ff.
 GFW_CLEAN = 0x3FF
 # Reference clock the HBM PLL multiplies (NV_PFB_FBM_PLL_CFG1 coeff N, [15:8]).
@@ -282,6 +294,18 @@ def hard_state(words, sku, violations):
     return out
 
 
+def _override_enabled(words):
+    """How many of the nine speed-select fields the override pair covers.
+
+    ``words`` is ``[FEAT_OVR_SM_SPD_0, FEAT_OVR_SM_SPD_1]``; None if either word
+    is missing, since half a pair says nothing about coverage. Value bits are
+    leftovers unless the field's own enable is set, so this counts enables only.
+    """
+    if any(w is None for w in words):
+        return None
+    return bin(words[0] & OVR_ENABLE_MASK).count("1") + bool(words[1] & 0x8)
+
+
 def runtime_state(info):
     """What the card is running on *this boot*, as read from BAR0.
 
@@ -304,12 +328,21 @@ def runtime_state(info):
     out = {}
 
     if selects or "feat_readout_1" in info or "feat_ovr_sm_spd_0" in info:
+        readout = info.get("feat_readout_1")
         out["compute"] = {
             "read": "feat_readout_1" in info,
-            "readout": info.get("feat_readout_1"),
-            "full_rate_now": info.get("feat_readout_1") == 0,
+            "readout": readout,
+            # The readout carries one bit per throttled field and bit6 is FP64's,
+            # so the word as a whole says nothing about the compute rate: a card
+            # with the two rate records burnt reads 0x40 and runs unthrottled.
+            "rate_full_now": readout is not None
+                             and (readout & ~FP64_THROTTLE_BIT) == 0,
+            "fp64_throttled": None if readout is None
+                              else bool(readout & FP64_THROTTLE_BIT),
             "override": [info.get("feat_ovr_sm_spd_0"),
                          info.get("feat_ovr_sm_spd_1")],
+            "override_enabled": _override_enabled([info.get("feat_ovr_sm_spd_0"),
+                                                   info.get("feat_ovr_sm_spd_1")]),
             "fused": selects,
             "fused_throttled": sorted(k for k, v in selects.items()
                                       if v == SS_THROTTLED),
