@@ -16,7 +16,8 @@ from ffcalc import dump as snapshot
 from ffcalc.analyze import analyze
 from ffcalc.dump import load_dump
 from ffcalc.generate import plan
-from ffcalc.optionmap import (BY_KEY, ENGINE_KEYS, ENGINE_PAIR_KEYS, FIELDS)
+from ffcalc.optionmap import (BY_KEY, ENGINE_KEYS, ENGINE_PAIR_KEYS, FIELDS,
+                              FF_ROW_MAX, FF_ROW_MIN, get_bits, set_bits)
 from ffcalc.simulate import simulate
 
 
@@ -207,8 +208,9 @@ class TestDump(unittest.TestCase):
 
     def test_a100_rewrites_fused_devid(self):
         """--a100 burns the device id itself, the way the community conversion
-        reports it: chain2 blk37/38 to 0x416a (0x20b5 << 1), and it says what
-        that costs."""
+        reports it: chain2 blk37 to 0x416a (0x20b5 << 1) and the VF half blk38
+        to 0x41ea (0x20f5 << 1), the pair a real A100 80GB PCIe carries. And it
+        says what that costs."""
         obj = plan(self.dump, a100=True)
         by_block = dict((r["block"], r) for r in obj["burn"]
                         if r["block"] in (37, 38))
@@ -216,11 +218,11 @@ class TestDump(unittest.TestCase):
         self.assertEqual(int(by_block[37]["new"], 0), 0x416a)
         self.assertEqual(by_block[37]["record"], "0x416a0942")
         self.assertEqual(by_block[37]["fields"], ["pcie_devida"])
-        self.assertEqual(int(by_block[38]["new"], 0), 0x416a)
-        self.assertEqual(by_block[38]["record"], "0x416a0982")
+        self.assertEqual(int(by_block[38]["new"], 0), 0x41ea)
+        self.assertEqual(by_block[38]["record"], "0x41ea0982")
         self.assertEqual(by_block[38]["fields"], ["pcie_devidb"])
         self.assertEqual(obj["targets"]["pcie_devida"], "0x20b5")
-        self.assertEqual(obj["targets"]["pcie_devidb"], "0x20b5")
+        self.assertEqual(obj["targets"]["pcie_devidb"], "0x20f5")
         warn = " ".join(obj["warnings"])
         for must in ("FUSED device id", "vBIOS", "CH341A", "MMIO"):
             self.assertIn(must, warn)
@@ -235,7 +237,7 @@ class TestDump(unittest.TestCase):
                       for r, v in rows.items()
                       if (v if isinstance(v, int) else int(v, 0)) == 0)
         rows[free[0]] = ffrecord.encode(2, 37, 0x416a)
-        rows[free[1]] = ffrecord.encode(2, 38, 0x416a)
+        rows[free[1]] = ffrecord.encode(2, 38, 0x41ea)
         obj = plan(dict(self.dump, ff_rows=rows), a100=True)
         self.assertFalse([r for r in obj["burn"] if r["block"] in (37, 38)])
         self.assertFalse(any("FUSED device id" in w for w in obj["warnings"]))
@@ -304,6 +306,64 @@ class TestDump(unittest.TestCase):
         self.assertTrue([r for r in obj["burn"] if r["block"] in (37, 38)])
         self.assertEqual(simulate(self.dump, obj)["errors"], [])
 
+    def _throttled_die(self):
+        """The sample with chain2 blk78/79 carrying what our dies measure: blk78
+        `0xDB6D` on every one of them, blk79's low byte the fifth select and its
+        high byte die-private. The pool's own values, not a register read."""
+        rows = dict(self.dump["ff_rows"])
+        free = sorted(int(r, 0) if isinstance(r, str) else r
+                      for r, v in rows.items()
+                      if (v if isinstance(v, int) else int(v, 0)) == 0)
+        rows[free[0]] = ffrecord.encode(2, 78, 0xDB6D)
+        rows[free[1]] = ffrecord.encode(2, 79, 0x94B6)
+        return dict(self.dump, ff_rows=rows)
+
+    def test_a100_burns_the_rate_selects_its_change_makes_decisive(self):
+        """An identity change switches off the host-side override that holds the
+        blocks at full rate, so from that boot the fused selects decide; the
+        plan carries the two records that make the fuse say "no throttle".
+        blk79's die-private high byte has to survive, hence the per-card value."""
+        dump = self._throttled_die()
+        obj = plan(dump, a100=True)
+        by_block = dict((r["block"], r) for r in obj["burn"] if r["chain"] == 2)
+        self.assertEqual(by_block[78]["record"], "0x00001382")
+        self.assertEqual(by_block[79]["record"], "0x940013c2")
+        self.assertEqual(by_block[78]["fields"], ["rate_select"])
+        warn = " ".join(obj["warnings"])
+        self.assertIn("rate_select -> 0", warn)
+        self.assertIn("FP64", warn)     # what these two rows do NOT cover
+        self.assertEqual(simulate(dump, obj)["errors"], [])
+        # already burnt: nothing left to burn, and no warning about it either
+        burnt = self._throttled_die()
+        more = sorted(int(r, 0) if isinstance(r, str) else r
+                      for r, v in burnt["ff_rows"].items()
+                      if (v if isinstance(v, int) else int(v, 0)) == 0)[2:]
+        burnt["ff_rows"][more[0]] = ffrecord.encode(2, 78, 0x0000)
+        burnt["ff_rows"][more[1]] = ffrecord.encode(2, 79, 0x9400)
+        obj = plan(burnt, a100=True)
+        self.assertFalse([r for r in obj["burn"] if r["block"] in (78, 79)])
+
+    def test_a100_says_what_the_host_side_unlocker_stops_doing(self):
+        """The bill for the identity change, printed with the plan: rate, per-GPC
+        SM reconfig, ECC. FP64 is called out as NOT part of the eight rate
+        selects (no FF record reaches it), and memory size is called out as not
+        on the bill at all (measured), so the warning cannot be read as 'a
+        smaller A100'."""
+        warn = " ".join(plan(self.dump, a100=True)["warnings"])
+        for must in ("host-side unlocker", "CFG1/LMR", "SM_RECONFIG", "ECC",
+                     "FP64 IS NOT part of that item", "81920 MiB", "1/32"):
+            self.assertIn(must, warn)
+
+    def test_skipping_the_rate_selects_under_a100_names_the_fallback(self):
+        """`--skip rate_select` is a legitimate choice (widen the driver's id
+        gate instead), but the plan has to say what the card then runs at."""
+        dump = self._throttled_die()
+        obj = plan(dump, a100=True, skip=["rate_select"])
+        self.assertFalse([r for r in obj["burn"] if r["block"] in (78, 79)])
+        warn = " ".join(obj["warnings"])
+        self.assertIn("rate_select skipped", warn)
+        self.assertIn("1/32", warn)
+
     def test_magic_d_whole_word_is_opt_in_and_still_experimental(self):
         """MAGIC_BITS_D is a capability declaration, so it is never a default
         target: --a100 or an explicit --set has to ask for it, and the A100
@@ -325,11 +385,36 @@ class TestDump(unittest.TestCase):
         self.assertNotIn("magic_d", obj["targets"])
         self.assertFalse([r for r in obj["burn"] if r["block"] == 46])
 
+    def test_rate_select_buys_exactly_the_two_records_it_claims(self):
+        """`--set rate_select=0x0` clears the eight compute rate selects and
+        touches nothing else: blk78 whole, blk79's low byte only, so each die's
+        private high byte survives and the record differs per card
+        (docs/BURNING.md section 8)."""
+        rows = dict(self.dump["ff_rows"])
+        free = sorted(int(r, 0) if isinstance(r, str) else r
+                      for r, v in rows.items()
+                      if (v if isinstance(v, int) else int(v, 0)) == 0)
+        rows[free[0]] = ffrecord.encode(2, 78, 0xDB6D)
+        rows[free[1]] = ffrecord.encode(2, 79, 0x94B6)
+        dump = dict(self.dump, ff_rows=rows)
+        obj = plan(dump, overrides={"rate_select": 0})
+        got = dict((r["block"], r) for r in obj["burn"]
+                   if r["block"] in (78, 79))
+        self.assertEqual(sorted(got), [78, 79])
+        self.assertEqual(got[78]["record"], "0x00001382")
+        self.assertEqual(got[79]["record"], "0x940013c2")
+        self.assertEqual([k for k in obj["targets"] if k == "rate_select"],
+                         ["rate_select"])
+        self.assertEqual(simulate(dump, obj)["errors"], [])
+
 
 class TestRuntimeState(unittest.TestCase):
-    """The runtime half of the picture. Rate, ECC and geometry are registers the
-    driver-side unlocker rewrites every boot, not fuse outcomes, so `report`
-    keeps them in their own section and never lets a burnt fuse claim them."""
+    """The runtime half of the picture. What the blocks run at, whether ECC is
+    on and what geometry is mapped are registers the driver-side unlocker
+    rewrites every boot; the fused half of the rate is in the pool (chain2
+    blk78/79) and the fused ECC/geometry bits are elsewhere, so `report` keeps
+    the layers in their own sections and never lets a burnt fuse claim a
+    runtime reading."""
 
     def setUp(self):
         self.rt = analyze(load_dump(SAMPLE))["runtime"]
@@ -338,7 +423,9 @@ class TestRuntimeState(unittest.TestCase):
         self.assertTrue(self.rt["compute"]["full_rate_now"])
         self.assertEqual(self.rt["compute"]["override"], [0x88888888, 0x8])
         # 0x5 is the 1/32-rate select; ss_dp holds something else, so it is not
-        # listed as throttled. The FF pool does not carry any of these words.
+        # listed as throttled. The pool does carry these fields (chain2
+        # blk78/79/81, docs/BURNING.md section 8); they read throttled here
+        # because no card of ours has burned those records yet.
         self.assertEqual(self.rt["compute"]["fused_throttled"],
                          ["ss_ffma", "ss_fmla16", "ss_fmla32", "ss_imla0",
                           "ss_imla1", "ss_imla2", "ss_imla3", "ss_imla4"])
@@ -347,6 +434,32 @@ class TestRuntimeState(unittest.TestCase):
         self.assertEqual(self.rt["ecc"]["fused"], 0)      # OPT_ECC_EN: not fused on
         self.assertTrue(self.rt["ecc"]["dram_master"])    # ECC_CTRL bit 0
         self.assertTrue(self.rt["ecc"]["dram_sideband"])  # ECC_CTRL bit 6: full size
+
+    # Chain-2 blocks 78/79 after replaying the factory records, measured off
+    # four dies: our three captures plus a read-only re-read of a fourth on
+    # another bench. docs/BURNING.md section 8 claims the eight throttled rate
+    # selects are the 3-bit fields starting at blk78 bit 0, and that the two
+    # community burn records (clear blk78, clear blk79's low byte) cover exactly
+    # that region. blk78 reads 0xDB6D on every die; blk79's high byte is
+    # die-private, and every one of them decodes to eight 0x5 fields.
+    SPEED_BLOCKS = ({78: 0xDB6D, 79: 0x6DB6},
+                    {78: 0xDB6D, 79: 0x9CB6},
+                    {78: 0xDB6D, 79: 0x94B6})
+
+    def test_the_pool_carries_the_rate_selects_where_the_docs_say(self):
+        for blk in self.SPEED_BLOCKS:
+            blocks = {2: blk}
+            self.assertEqual([get_bits(blocks, 2, 78 * 16 + 3 * i, 3)
+                              for i in range(8)], [0x5] * 8)
+            # the two records the report carries: blk78 cleared whole, blk79
+            # cleared in its low byte only
+            cleared = {2: {**blk, 78: 0x0000, 79: blk[79] & 0xFF00}}
+            self.assertEqual([get_bits(cleared, 2, 78 * 16 + 3 * i, 3)
+                              for i in range(8)], [0] * 8)
+        # blk79's high byte is outside the field region and is the die's own
+        # business, which is why the record has to be computed per card.
+        self.assertEqual(sorted({b[79] & 0xFF00 for b in self.SPEED_BLOCKS}),
+                         [0x6D00, 0x9400, 0x9C00])
 
     def test_geometry_board_and_macro(self):
         self.assertEqual(self.rt["geometry"]["mmu_lmr"], 0x28B)
@@ -1092,7 +1205,7 @@ class TestIngest(unittest.TestCase):
 
         obj, by_block = scan("a100", ["--a100"])
         self.assertEqual(by_block[37]["record"], "0x416a0942")
-        self.assertEqual(by_block[38]["record"], "0x416a0982")
+        self.assertEqual(by_block[38]["record"], "0x41ea0982")
         self.assertEqual(int(by_block[46]["new"], 0), 0x8000)
         self.assertTrue(any("capability declaration" in w
                             for w in obj["warnings"]))
@@ -1329,6 +1442,171 @@ class TestSnapshotCodec(unittest.TestCase):
             self.assertEqual(load_dump(path)["ff_rows"],
                              dict((r, v) for r, v in
                                   load_dump(via_probe)["ff_rows"].items()))
+
+
+class TestFbGeometryGate(unittest.TestCase):
+    """The four FB ``*_disable`` words are four encodings of one decision, and a
+    burn that moves one of them asks for a framebuffer no hardware can present: the
+    partition is on while its FB fabric is still off, and the boot geometry walk
+    reads what the words claim.
+
+    The vendored sample's own FB words are not in one-judgement shape (its ``fbio``
+    word is 0 and its ``rop_l2`` word carries half pairs), so the refusal tests
+    rewrite those blocks first: a gate has to be able to refuse the plan in front of
+    it instead of inheriting a mismatch from the snapshot it was handed."""
+
+    def setUp(self):
+        self.dump = load_dump(SAMPLE)
+        self.tmp = tempfile.mkdtemp(prefix="ffcalc-fbgeo-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _one_judgement(self, disabled=0x842, dead=0x840):
+        """The sample with the blocks that carry the FB disable words rewritten so
+        all four mark `disabled`, in the FF rows and in the registers alike.
+
+        ``fbp_defective`` stays at `dead`, so FBP 1 is held off by the FF pool and
+        not by the silicon: 8 GiB this card is allowed to hand back, which is what
+        makes "move all four words" a plan worth letting through and "move one word"
+        one worth refusing.
+        """
+        word = hardrows.expand_per_fbp(disabled)
+        base = ffrecord.replay(dict((r, v) for r, v in self.dump["ff_rows"].items()
+                                    if FF_ROW_MIN <= r <= FF_ROW_MAX))
+        pending = {1: dict(base.get(1, {}))}
+        for key, value in (("fbp_disable", disabled), ("fbpa_disable", word),
+                           ("fbio_disable", word), ("rop_l2_disable", word)):
+            field = BY_KEY[key]
+            set_bits(pending.setdefault(field.chain, {}), field.bit, field.width,
+                     value)
+        rows = dict(self.dump["ff_rows"])
+        row = 400                       # above every row the sample already uses
+        for blk, new in sorted(pending[1].items()):
+            if new != base.get(1, {}).get(blk, 0):
+                rows[row] = ffrecord.encode(1, blk, new)
+                row += 1
+        words = dict(self.dump["option_words"])
+        words.update({"fbp_disable": disabled, "fbpa_disable": word,
+                      "fbio_disable": word, "rop_l2_disable": word,
+                      "fbpa_defective": hardrows.expand_per_fbp(dead),
+                      "fbio_defective": hardrows.expand_per_fbp(dead),
+                      "rop_l2_defective": hardrows.expand_per_fbp(dead)})
+        return {"sku": "8gb", "source": "one-judgement",
+                "uuid": self.dump.get("uuid"), "ff_rows": rows,
+                "option_words": words, "info": self.dump.get("info", {})}
+
+    def _card_file(self, dump, name="card.json"):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w") as f:
+            json.dump({"sku": dump["sku"], "uuid": dump.get("uuid"),
+                       "option_words": dump["option_words"], "info": dump["info"],
+                       "ff_rows": dict(("%d" % r, v) for r, v in
+                                       dump["ff_rows"].items())}, f)
+        return path
+
+    def test_the_gate_lets_a_plan_move_all_four_words(self):
+        """Clearing the one SKU-masked partition, with all four words moved in the
+        same round: nothing here is below a hard row and the geometry adds up, so
+        the plan is the right answer to the question and has to be written."""
+        dump = self._one_judgement()
+        obj = plan(dump, mig=False,
+                   overrides={"fbp_disable": 0x840, "fbpa_disable": 0xc03000,
+                              "fbio_disable": 0xc03000, "rop_l2_disable": 0xc03000})
+        self.assertEqual(obj["analysis"]["fb_words"]["reference"], 0x840)
+        self.assertTrue(obj["analysis"]["fb_words"]["consistent"])
+        burned = {key for rec in obj["burn"] for key in rec["fields"]}
+        self.assertTrue(set(hardrows.FB_DISABLE_WORDS) <= burned, burned)
+        # 72 GiB today (FBP 1 is off for SKU reasons) -> 80 GiB, the hard ceiling:
+        # the whole of what this card's FF pool can still buy, in one round.
+        self.assertEqual(analyze(dump)["fb_now_gib"], 72)
+        self.assertEqual(obj["analysis"]["fb_gib"], 80)
+        res = simulate(dump, obj)
+        self.assertFalse([e for e in res["errors"] if "FB disable words" in e])
+
+    def test_the_gate_refuses_a_plan_that_moves_one_word(self):
+        """The cheapest-looking way to buy 8 GiB: clear FBP 1 in ``fbp_disable`` and
+        say nothing about the fabric words. No hard row is involved, so this is the
+        gate alone that stops it, and it stops it before a row is spent."""
+        dump = self._one_judgement()
+        with self.assertRaises(hardrows.InconsistentFbWords) as cm:
+            plan(dump, mig=False, only=["fbp_disable"])
+        msg = str(cm.exception)
+        self.assertIn("fbp_disable -> 0x840", msg)
+        self.assertIn("fbio_disable -> 0x842", msg)
+        self.assertIn("0xc03000", msg)      # the encoding the word was owed
+        self.assertIn("--set", msg)
+
+    def test_the_refusal_is_printed_and_no_plan_is_written(self):
+        plan_path = os.path.join(self.tmp, "p.json")
+        rc, out = quiet(["gen", self._card_file(self._one_judgement()),
+                         "-o", plan_path, "--only", "fbp_disable", "--no-mig"])
+        self.assertEqual(rc, 2)
+        self.assertIn("REFUSED: this burn leaves the four FB disable words", out)
+        self.assertFalse(os.path.exists(plan_path))
+
+    def test_a_snapshot_that_arrived_inconsistent_is_warned_and_not_refused(self):
+        """The sample's own words disagree, so a plan for it is judged on what it
+        changes and not on what it inherited -- but the disagreement is still said
+        out loud, because every plan for that card starts from it."""
+        obj = plan(self.dump, mig=False)
+        self.assertTrue(any("FB disable words do not mark one FBP set" in w
+                            for w in obj["warnings"]))
+        res = simulate(self.dump, obj)
+        self.assertFalse([e for e in res["errors"] if "FB disable words" in e])
+
+    def test_sim_caught_a_one_word_burn_file(self):
+        """A hand-made plan, or one written before this gate existed: the same state
+        has to be caught on the way to the card, not only on the way from the
+        generator."""
+        dump = self._one_judgement()
+        obj = plan(dump, mig=False,
+                   overrides={"fbp_disable": 0x840, "fbpa_disable": 0xc03000,
+                              "fbio_disable": 0xc03000, "rop_l2_disable": 0xc03000})
+        obj["burn"] = [rec for rec in obj["burn"] if rec["block"] == 19]
+        res = simulate(dump, obj)
+        self.assertTrue([e for e in res["errors"]
+                         if "FB disable words do not mark one FBP set" in e])
+
+    def test_a_snapshot_without_all_four_words_says_it_did_not_self_check(self):
+        """Three of four is not a pass: the agreement is unknown, and `report` has
+        to say that instead of staying silent and letting the reader assume the
+        check ran."""
+        dump = self._one_judgement()
+        words = {k: v for k, v in dump["option_words"].items()
+                 if k != "fbio_disable"}
+        three = dict(dump, option_words=words)
+        self.assertIsNone(hardrows.disable_consistency(words)["consistent"])
+        self.assertEqual(hardrows.disable_consistency(words)["missing"],
+                         ["fbio_disable"])
+        rc, out = quiet(["report", self._card_file(three)])
+        self.assertEqual(rc, 0)
+        self.assertIn("not self-checked", out)
+        self.assertIn("no fbio_disable", out)
+
+    def test_report_prints_the_fb_cross_check_both_ways(self):
+        rc, out = quiet(["report", self._card_file(self._one_judgement())])
+        self.assertEqual(rc, 0)
+        self.assertIn("the four FB disable words mark one FBP set", out)
+        rc, out = quiet(["report", self._card_file(self.dump)])
+        self.assertIn("CROSS-CHECK FAILS: the four FB disable words", out)
+        self.assertIn("half pair", out)     # the rop_l2 word's own shape is named
+
+    def test_the_target_says_how_many_partitions_it_declares(self):
+        """The predicate under the capacity number: what the target declares present
+        against what the hard rows support. Clearing every FB disable bit on this
+        card declares 12 partitions on a die with 10 live, so the potential stays at
+        80 GiB and the plan says which two partitions are phantom."""
+        dump = self._one_judgement()
+        rep = analyze(dump, {"fbp_disable": 0x0, "fbpa_disable": 0,
+                             "fbio_disable": 0, "rop_l2_disable": 0})
+        self.assertEqual(rep["fb_declared_fbp"], 12)
+        self.assertEqual(rep["fb_phantom_fbp"], 2)
+        self.assertEqual(rep["fb_gib"], 80)
+        self.assertTrue(any("declares 12 partitions, this die has 10 live, so 2 are "
+                            "phantom" in w for w in rep["warnings"]))
+        rc, out = quiet(["report", self._card_file(dump),
+                         "--set", "fbp_disable=0x0"])
+        self.assertIn("declares 12 partitions", out)
+        self.assertIn("potential framebuffer: 80 GiB", out)
 
 
 if __name__ == "__main__":

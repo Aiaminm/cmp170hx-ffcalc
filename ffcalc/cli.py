@@ -80,6 +80,33 @@ def _print_analysis(rep):
         print("\n[Framebuffer potential]")
         print("  fbp_disable  current=0x%x  target=0x%x"
               % (w.get("fbp_disable", 0), rep["targets"].get("fbp_disable", 0)))
+        fbw = rep.get("fb_words") or {}
+        if fbw.get("consistent") is True:
+            print("    the four FB disable words mark one FBP set (%s): one "
+                  "judgement in four encodings, as every die here carries it"
+                  % hardrows.fmt_fbp_sets(fbw["sets"]))
+        elif fbw.get("consistent") is False:
+            print("    CROSS-CHECK FAILS: the four FB disable words do not mark one "
+                  "FBP set: %s. fbp_disable is one bit per FBP, the other three are "
+                  "two bits per FBP, so the set 0x%x is 0x%x in those; a partition "
+                  "whose FB fabric disagrees with it is not a smaller framebuffer, "
+                  "it is a geometry the boot walk cannot walk"
+                  % (hardrows.fmt_fbp_sets(fbw["sets"]), fbw["reference"],
+                     hardrows.expand_per_fbp(fbw["reference"])))
+        elif fbw.get("missing"):
+            print("    not self-checked: this snapshot reads %d of the four FB "
+                  "disable words (no %s), so their agreement is unknown here, not "
+                  "\"agreed\""
+                  % (len(hardrows.FB_DISABLE_WORDS) - len(fbw["missing"]),
+                     ", ".join(fbw["missing"])))
+        if rep.get("fb_phantom_fbp"):
+            print("    the target declares %d partitions and this die has %d live: "
+                  "%d phantom. The shadow registers do read the target, so a "
+                  "readout agreeing is not success -- the walk issues reads into "
+                  "partitions that are not there"
+                  % (rep["fb_declared_fbp"],
+                     (rep.get("hard") or {}).get("ceiling_fbp"),
+                     rep["fb_phantom_fbp"]))
         print("  usable FBP: %d / 12" % rep["usable_fbp"])
         print("  potential framebuffer: %d GiB" % rep["fb_gib"])
         hard = rep.get("hard") or {}
@@ -113,14 +140,17 @@ def _print_analysis(rep):
 def _print_runtime(rep):
     """What this boot is running on, as opposed to what the fuses allow.
 
-    The FF pool sets the resource set (SMs, memory, NVLink, link speed). Rate,
-    ECC and geometry are runtime registers the driver-side unlocker rewrites
-    every boot, so the two layers do not imply each other: our cards have
-    OPT_ECC_EN fused to 0 while ECC_CTRL reports DRAM ECC enabled for this boot,
-    and the speed selects read their factory setting while the blocks run
-    unthrottled. Every word here is read-only, read off two unlocked cards with
-    the driver attached; a snapshot taken before the readout map carried them
-    says so instead of inventing a value.
+    The FF pool sets the resource set (SMs, memory, NVLink, link speed) and
+    carries the fused compute rate; ECC and geometry are runtime registers the
+    driver-side unlocker rewrites every boot. The layers do not imply each
+    other: our cards have OPT_ECC_EN fused to 0 while ECC_CTRL reports DRAM ECC
+    enabled for this boot, and the speed selects read their throttled factory
+    value while the blocks run unthrottled -- the override island is holding
+    them, and no burnt record has cleared them yet (the fields themselves are in
+    the pool; docs/BURNING.md section 8 locates them). Every word here is
+    read-only, read off unlocked cards with the driver attached; a snapshot
+    taken before the readout map carried them says so instead of inventing a
+    value.
     """
     rt = rep.get("runtime") or {}
     print("\n[Runtime state (BAR0, this boot)]")
@@ -138,9 +168,10 @@ def _print_runtime(rep):
                   % (c["override"][0], c["override"][1]))
         if c["fused_throttled"]:
             print("    speed selects reading 0x%x (%s) while the blocks above "
-                  "are unthrottled: the FF pool does not carry these words, so "
-                  "the effective rate comes from the feature-override island, "
-                  "not from a burnt record"
+                  "are unthrottled: the feature-override island is holding "
+                  "them; the fused value is burnt in the pool (chain2 blk78/79, "
+                  "see docs/BURNING.md section 8) and no card here has burned "
+                  "it yet"
                   % (SS_THROTTLED, ", ".join("%s=0x%x" % (k, v) for k, v in
                                              sorted(c["fused"].items())
                                              if k in c["fused_throttled"])))
@@ -621,13 +652,19 @@ def _dispatch(argv=None):
     p.add_argument("--a100", action="store_true",
                    help="HIGH RISK (community-reported, not reproduced on our "
                         "cards): rewrite the FUSED device id 0x20c2 -> 0x20b5 "
-                        "(chain2 blk37/38) so an A100 80GB PCIe vBIOS boots, "
+                        "and its VF half -> 0x20f5 (chain2 blk37/38) so an "
+                        "A100 80GB PCIe vBIOS boots, "
                         "and take the whole MAGIC_BITS_D capability word with "
                         "it (--skip magic_d for the conversion report's "
                         "minimum). You then have to flash that vBIOS "
                         "yourself, and a platform that fails to POST leaves "
                         "only CH341A recovery. Not needed for full capability "
-                        "+ Gen4: the default plan covers that")
+                        "+ Gen4: the default plan covers that. It also carries "
+                        "the two records that clear the eight compute rate "
+                        "selects (chain2 blk78/79), because the host-side rate "
+                        "override is gated on the old id and stops applying to "
+                        "a card fused as an A100 -- --skip rate_select leaves "
+                        "them fused (docs/BURNING.md sec 8)")
     p.add_argument("--allow-hard-floor", action="store_true",
                    help="with --set: let a target clear a bit that *_DEFECTIVE "
                         "sets. Default is to refuse, because that state is not "
@@ -758,7 +795,7 @@ def _dispatch(argv=None):
             print("how to fix: %s" % ffrows.GUIDANCE)
             print("no burn plan was written to %s" % args.out)
             return 2
-        except hardrows.BeyondHardFloor as e:
+        except hardrows.PlanRefused as e:
             print("REFUSED: %s" % e)
             print("no burn plan was written to %s" % args.out)
             return 2
@@ -933,8 +970,8 @@ def main(argv=None):
     except BadSnapshot as e:
         print("FAIL: %s" % e)
         return 2
-    except hardrows.BeyondHardFloor as e:
-        # A plan asked for a state the FF pool cannot deliver (`scan` reaches it
+    except hardrows.PlanRefused as e:
+        # A plan asked for something the FF pool cannot deliver (`scan` reaches it
         # too, since it plans every card it collects): say what and stop, rather
         # than let a caller read a potential number off a traceback.
         print("REFUSED: %s" % e)

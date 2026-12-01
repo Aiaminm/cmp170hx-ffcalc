@@ -135,6 +135,57 @@ class TestFolding(unittest.TestCase):
         self.assertIsNone(unread["consistent"])       # unknown, not "agreed"
 
 
+class TestDisableCrossCheck(unittest.TestCase):
+    """The same cross-check on the writable side: the four ``*_disable`` words carry
+    one judgement, and unlike the defective masks this is a state a burn order can
+    still walk into."""
+
+    def test_the_words_read_off_the_real_cards_mark_one_set(self):
+        """Both shapes this bench's three dies use, the 10-partition card and the
+        8-partition one, read back as the four encodings of the same set."""
+        for mask, word in ((0x840, 0xc03000), (0x2d, 0xcf3)):
+            res = hardrows.disable_consistency({
+                "fbp_disable": mask, "fbpa_disable": word, "fbio_disable": word,
+                "rop_l2_disable": word})
+            self.assertTrue(res["consistent"], res)
+            self.assertEqual(res["reference"], mask)
+            self.assertEqual(res["disagrees"], 0)
+
+    def test_a_partition_on_with_its_fabric_off_is_a_mismatch(self):
+        """``fbp_disable`` 0x21 with the three 24-bit words still at 0xcf3: FBP 2 and
+        3 are named live by one word and off by the other three."""
+        res = hardrows.disable_consistency({
+            "fbp_disable": 0x21, "fbpa_disable": 0xcf3, "fbio_disable": 0xcf3,
+            "rop_l2_disable": 0xcf3})
+        self.assertFalse(res["consistent"])
+        self.assertEqual(sorted(key for key, _set, _half in res["mismatch"]),
+                         ["fbio_disable", "fbpa_disable", "rop_l2_disable"])
+        self.assertEqual(res["disagrees"], 0x2d ^ 0x21)     # FBP 2 and 3
+        self.assertIn("fbpa_disable -> 0x2d",
+                      hardrows.fmt_fbp_sets(res["sets"]))
+
+    def test_a_half_pair_cannot_agree_with_a_one_bit_word(self):
+        """A word can fold to the right set and still carry a pair with one bit set:
+        that bit marks half a partition, which is not a shape the factory uses and
+        not one any other word can restate."""
+        word = hardrows.expand_per_fbp(0x840) | 0x100    # bit8 alone: FBP4's pair
+        self.assertEqual(hardrows.fold_two_per_fbp(word), 0x840)
+        self.assertEqual(hardrows.half_pairs(word), 0x10)
+        res = hardrows.disable_consistency({
+            "fbp_disable": 0x840, "fbpa_disable": 0xc03000, "fbio_disable": 0xc03000,
+            "rop_l2_disable": word})
+        self.assertFalse(res["consistent"])
+        self.assertEqual([key for key, _set, _half in res["mismatch"]],
+                         ["rop_l2_disable"])
+        self.assertEqual(res["disagrees"], 0x10)
+
+    def test_words_that_were_not_read_are_unknown_not_agreed(self):
+        res = hardrows.disable_consistency({"fbp_disable": 0x2d,
+                                            "fbpa_disable": 0xcf3})
+        self.assertIsNone(res["consistent"])
+        self.assertEqual(res["mismatch"], [])
+
+
 class TestSolver(unittest.TestCase):
     """`defmap` must reproduce the coordinates from snapshots, and reproduce the
     absence of the fields whose home is the FF pool."""

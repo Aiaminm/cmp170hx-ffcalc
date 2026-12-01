@@ -32,6 +32,16 @@ and GSP-RM died in the booter's instruction fetch, ``PTOP_GFW_BOOT`` at 0x1 and
 not a success criterion for anything on the memory side, and `gen` refuses a
 target that clears a defective bit (``--allow-hard-floor`` for the experiment).
 
+The one-judgement property has a writable half: the four ``*_DISABLE`` words carry
+the same FBP set, in the same two encodings (``fbp_disable`` one bit per FBP, the
+three others two bits per FBP), on every die here both before and after a burn. A
+burn that moves one of them and not the others leaves a partition declared live with
+its FB fabric still switched off, which is a geometry with no hardware behind it --
+so ``ffcalc.hardrows.disable_consistency`` is what `gen` gates a plan on, and what
+`report` prints. That gate is not the same statement as the defective one: clearing
+a dead FBP's disable bit is a plan that cannot buy memory, while an inconsistent
+fourth of the geometry is a plan that cannot be walked.
+
 How the coordinates below were obtained, and how to re-derive them here
 (``python -m ffcalc defmap cards/*.json``): factory rows store every logical
 word twice (row 2k and 2k+1), so rows 0-221 read as 111 logical words, one
@@ -69,6 +79,8 @@ COPY_MISMATCH_ROWS = (18, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 68, 70, 72,
 # 2i and 2i+1). Checking the three against ``fbp_defective`` costs nothing and
 # catches a snapshot that mixed two cards.
 FOLD_TWO_PER_FBP = ("fbpa_defective", "fbio_defective", "rop_l2_defective")
+#: The same judgement on the writable side (see :func:`disable_consistency`).
+FB_DISABLE_WORDS = ("fbp_disable", "fbpa_disable", "fbio_disable", "rop_l2_disable")
 TOTAL_FBP = 12
 
 # ``fbp_defective``: the solved position, and the field a capacity ceiling is
@@ -166,12 +178,30 @@ HARD_FIELDS = tuple([
 HARD_BY_KEY = dict((f.key, f) for f in HARD_FIELDS)
 
 
-class BeyondHardFloor(ValueError):
+class PlanRefused(ValueError):
+    """A plan asked for a state this card cannot reach; ``gen`` says so and writes
+    no plan file. The two subclasses are the two ways a target can be wrong: it
+    can ask for a hard-row bit the FF pool does not own, or it can ask for FB
+    geometry that does not add up. Both are cheaper to hear about here than at the
+    next cold boot."""
+
+
+class BeyondHardFloor(PlanRefused):
     """A plan targets a block whose defect that plan cannot overrule.
 
     Raised by ``gen`` for a target that clears a bit ``*_DEFECTIVE`` sets while
     the plan carries no RIR record (this tool reads RIR and cannot yet burn one).
     See the module docstring for what that state does to a card.
+    """
+
+
+class InconsistentFbWords(PlanRefused):
+    """A plan leaves the four FB ``*_disable`` words marking different FBP sets.
+
+    Raised by ``gen`` when the burn itself breaks the one-judgement property (see
+    :func:`disable_consistency`): the partition comes back with its FB fabric still
+    switched off, or the other way round. That geometry has no hardware behind it,
+    and the boot walk reads the partitions the words claim are there.
     """
 
 
@@ -279,6 +309,80 @@ def dead_fbps(words):
     if mask is not None and len(out["sources"]) == len(FOLD_TWO_PER_FBP):
         out["consistent"] = not out["mismatch"]
     return out
+
+
+def half_pairs(value):
+    """FBP bits where a 24-bit word sets one bit of the pair and not the other.
+
+    The factory does not use this shape (see :func:`dead_fbps`), and no comparison
+    against the one-bit-per-FBP ``fbp_disable`` can match it: folding reads a half
+    pair as "not marked", so a word carrying one claims a judgement no other word
+    agrees with while still folding to a set that looks plausible.
+    """
+    mask = 0
+    for fbp in range(TOTAL_FBP):
+        if (value >> (2 * fbp)) & 3 in (1, 2):
+            mask |= 1 << fbp
+    return mask
+
+
+def disable_fbp_sets(words):
+    """What each of the four FB ``*_disable`` words switches off, as an FBP set.
+
+    ``fbp_disable`` is one bit per FBP; the other three are 24-bit with two bits per
+    FBP, so every word is folded before anything is compared. `half` names the
+    half-set pairs, which cannot agree with anything (see :func:`half_pairs`).
+    """
+    out = {}
+    for key in FB_DISABLE_WORDS:
+        value = words.get(key)
+        if value is None:
+            continue
+        if key == "fbp_disable":
+            out[key] = {"raw": value, "fbp_set": value & ((1 << TOTAL_FBP) - 1),
+                        "half": 0}
+        else:
+            out[key] = {"raw": value, "fbp_set": fold_two_per_fbp(value),
+                        "half": half_pairs(value)}
+    return out
+
+
+def disable_consistency(words):
+    """Do the four FB ``*_disable`` words mark one FBP set?
+
+    :func:`dead_fbps` asks this about the hard rows, where the answer is a factory
+    fact; this asks it about the FF pool, where the answer is something a burn order
+    can still get wrong. On every die this repo has read -- three, before a burn and
+    after one -- the four disable words mark one set, exactly as the four defective
+    words do, because a partition and its FB fabric are switched off together.
+    ``reference`` is ``fbp_disable``'s set: the word the capacity number is read
+    off, which the other three are expected to restate in their own encoding.
+    ``consistent`` is None when the snapshot did not read all four words, with the
+    unread ones named in ``missing``: unknown, not "agreed" (the same stance as
+    :func:`dead_fbps`).
+    """
+    sets = disable_fbp_sets(words)
+    out = {"sets": sets, "reference": None, "mismatch": [], "disagrees": 0,
+           "missing": [key for key in FB_DISABLE_WORDS if key not in sets],
+           "consistent": None}
+    if len(sets) < len(FB_DISABLE_WORDS):
+        return out
+    ref = sets["fbp_disable"]["fbp_set"]
+    out["reference"] = ref
+    for key, entry in sets.items():
+        if entry["fbp_set"] != ref or entry["half"]:
+            out["mismatch"].append((key, entry["fbp_set"], entry["half"]))
+            out["disagrees"] |= ref ^ entry["fbp_set"] | entry["half"]
+    out["consistent"] = not out["mismatch"]
+    return out
+
+
+def fmt_fbp_sets(sets):
+    """:func:`disable_fbp_sets` output as one line, for a report or a refusal."""
+    return ", ".join("%s -> 0x%x%s" % (key, entry["fbp_set"],
+                                       " (half pair 0x%x)" % entry["half"]
+                                       if entry["half"] else "")
+                     for key, entry in sorted(sets.items()))
 
 
 def fbp_bit(fbp):

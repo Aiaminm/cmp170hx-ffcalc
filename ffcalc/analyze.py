@@ -393,26 +393,53 @@ def analyze(dump, overrides=None, mig_keys=()):
     usable_fbp = None
     fb_gib = None
     fb_now = None
+    declared = phantom = None
+    # The FF-pool side of the same geometry question: the four FB disable words are
+    # four encodings of one decision, and a snapshot where they disagree describes a
+    # framebuffer that cannot be walked (a partition switched on while its FB fabric
+    # is still switched off). Report it whatever its origin; `gen` refuses to be the
+    # burn that creates it.
+    fb_words = hardrows.disable_consistency(words)
+    if fb_words["consistent"] is False:
+        warnings.append(
+            "the four FB disable words do not mark one FBP set (%s): all three "
+            "dies here carry one judgement in four words, so this card is either "
+            "mid-experiment or the snapshot mixes sources; %d of the %d partitions "
+            "are not marked the same way twice, and a partition whose FB fabric "
+            "disagrees with it has no walkable geometry behind it"
+            % (hardrows.fmt_fbp_sets(fb_words["sets"]),
+               popcount(fb_words["disagrees"]), TOTAL_FBP))
     if fbp_cur is not None:
         fb_now = (TOTAL_FBP - popcount(fbp_cur & 0xfff)) * \
             BYTES_PER_FBP[dump["sku"]]
     if fbp_tgt is not None:
         usable_fbp = TOTAL_FBP - popcount((fbp_tgt | fbp_floor) & 0xfff)
         fb_gib = usable_fbp * BYTES_PER_FBP[dump["sku"]]
+        # The predicate a capacity number either satisfies or does not, stated as
+        # arithmetic: what the target *declares* present -- its own mask, nothing
+        # floored, because the shadow registers really do follow it -- against what
+        # ``*_DEFECTIVE`` says is there. Every declared partition past the floor is
+        # a read the boot geometry walk issues into silicon that is not there.
+        declared = TOTAL_FBP - popcount(fbp_tgt & 0xfff)
+        if hard["read"]:
+            phantom = max(0, declared - hard["ceiling_fbp"])
         if dump["sku"] == "8gb" and usable_fbp > 10:
             warnings.append(
                 "%d FBP usable -> %d GiB; production A100 caps at 10 FBP/80 "
                 "GiB, verify geometry encoding before trusting >80" %
                 (usable_fbp, fb_gib))
         if fbp_floor & ~fbp_tgt:
-            raw_fbp = TOTAL_FBP - popcount(fbp_tgt & 0xfff)
             warnings.append(
                 "fbp_disable target 0x%x clears %d FBP that fbp_defective marks "
-                "dead: the potential stays at the hard ceiling (%d GiB, %d FBP), "
-                "not the %d GiB the raw target implies -- the shadow words will "
-                "read the target, the memory will not be there"
-                % (fbp_tgt, popcount(fbp_floor & ~fbp_tgt), fb_gib, usable_fbp,
-                   raw_fbp * BYTES_PER_FBP[dump["sku"]]))
+                "dead: the target declares %d partitions, this die has %d live, so "
+                "%d are phantom. The potential stays at the hard ceiling (%d GiB, "
+                "%d FBP), not the %d GiB the raw target implies, and the shadow "
+                "words reading the target is not success: the boot geometry walk "
+                "reads the partitions the words claim, and on this bench's 8 GB "
+                "card it stopped at PTOP_GFW_BOOT=0x1 with gsp_riscv_status=0"
+                % (fbp_tgt, popcount(fbp_floor & ~fbp_tgt), declared,
+                   hard["ceiling_fbp"], phantom, fb_gib, usable_fbp,
+                   declared * BYTES_PER_FBP[dump["sku"]]))
 
     # Same flooring on the compute side: a GPC or TPC the factory marked dead does
     # not come back because a disable bit was cleared.
@@ -451,6 +478,12 @@ def analyze(dump, overrides=None, mig_keys=()):
         "usable_fbp": usable_fbp,
         "fb_gib": fb_gib,
         "fb_now_gib": fb_now,
+        # What the target declares present, how many of those partitions the hard
+        # rows do not support, and whether the four FB disable words even describe
+        # one geometry: three numbers a capacity claim has to be checked against.
+        "fb_declared_fbp": declared,
+        "fb_phantom_fbp": phantom,
+        "fb_words": fb_words,
         "sm_count": sm_count,
         "sm_per_gpc": per_gpc,
         "nvlink_ok": (nvlink == 0) if nvlink is not None else None,

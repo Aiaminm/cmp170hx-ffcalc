@@ -1,4 +1,4 @@
-from . import ffrecord, ffrows
+from . import ffrecord, ffrows, hardrows
 from .analyze import free_ff_rows, replay_blocks, used_ff_rows
 from .optionmap import BY_KEY, FIELDS, FF_ROW_MAX, FF_ROW_MIN, decode_field
 
@@ -90,6 +90,22 @@ def simulate(dump, plan_obj):
         if cur.get(f.key, 0) != new.get(f.key, 0):
             errors.append("%s: collateral change 0x%x -> 0x%x"
                           % (f.key, cur[f.key], new[f.key]))
+
+    # The four FB disable words have to describe one geometry after this plan too.
+    # `gen` refuses such a plan (see hardrows.InconsistentFbWords); a hand-made burn
+    # file, or one produced before the gate existed, gets caught here instead of at
+    # the next cold boot. Only when this plan is what breaks the property: a card
+    # that arrived mid-experiment is not this plan's mistake.
+    fb_now = hardrows.disable_consistency(cur)
+    fb_after = hardrows.disable_consistency(new)
+    if fb_now.get("consistent") and not fb_after["consistent"]:
+        errors.append(
+            "FB disable words do not mark one FBP set after this plan (%s): a "
+            "partition whose FB fabric disagrees with it has no hardware behind it "
+            "-- set all four words in the same plan (fbp_disable 0x%x is 0x%x in "
+            "the 24-bit ones)"
+            % (hardrows.fmt_fbp_sets(fb_after["sets"]), fb_after["reference"],
+               hardrows.expand_per_fbp(fb_after["reference"])))
 
     free_after = len(free) - len(plan_obj["burn"])
     if free_after < 0:

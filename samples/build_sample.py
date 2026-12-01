@@ -84,8 +84,9 @@ INFO = {
     "feat_ovr_row_remap": 0x0,
     "feat_readout_1": 0x0,          # 0 = no throttle in effect; 0x016db6ed = throttled
 
-    # Fused speed selects: 0x5 is the 1/32-rate slot, and this is the half the
-    # FF pool does not carry -- an unlocked card still reads them throttled.
+    # Fused speed selects: 0x5 is the 1/32-rate slot. The pool does carry them
+    # (chain2 blk78/79, docs/BURNING.md section 8), and an unlocked card still
+    # reads them throttled because the override island above wins.
     "ss_dp": 0x1,
     "ss_ffma": 0x5,
     "ss_fmla16": 0x5,

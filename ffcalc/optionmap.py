@@ -147,7 +147,8 @@ FIELDS = [
                 opt_in=True),
     OptionField("pcie_devidb", "NV_FUSE_OPT_PCIE_DEVIDB",
                 2, 609, 16, "identity", "",
-                "fused device id (mirror); --a100 rewrites it to 0x20b5",
+                "fused device id (VF half, DEVIDA + 0x40); --a100 rewrites it "
+                "to 0x20f5, --skip pcie_devidb burns DEVIDA alone",
                 opt_in=True),
     OptionField("disable_gen3_speed_bit1", "NV_FUSE_OPT_DISABLE_GEN3_SPEED",
                 2, 39 * 16 + 1, 1, "pcie", "",
@@ -173,6 +174,25 @@ FIELDS = [
                 2, 730, 32, "identity", "",
                 "whole MAGIC_BITS_D word; --a100 rewrites it, --set pins it",
                 opt_in=True),
+    # ---- compute-block rate selects (Chain 2) ------------------------------
+    # Eight 3-bit rate selects (FFMA / FMLA16 / FMLA32 / IMLA0-4) packed back to
+    # back from chain2 blk78 bit0 through blk79's low byte. Four dies read
+    # 0xDB6D in blk78 and decode to eight 0x5 fields (1/32 rate), and the
+    # registers agree: ss_ffma/ss_fmla16/ss_fmla32/ss_imla0..4 all read 0x5,
+    # with FEAT_READOUT_1 at 0x016db6ed whenever no host-side override is
+    # holding them. `--set rate_select=0` is the persistent form of what
+    # feat_ovr_sm_spd_0 does for one boot; blk79's high byte is die-private and
+    # the field width keeps it, which is why the record differs per card.
+    # opt_in (never a default target) but part of what `--a100` asks for, since
+    # that change is what makes the fused value decisive (see A100_TARGETS). Two
+    # rows, never burned here yet (docs/BURNING.md section 8), and FP64's own
+    # select is a column fuse no FF record reaches, so this can never be the
+    # whole rate story.
+    OptionField("rate_select", "NV_FUSE_OPT_SM_SPEED_SELECT",
+                2, 78 * 16, 24, "rate", "",
+                "eight compute-block rate selects; --set rate_select=0x0 "
+                "clears them and leaves FP64 where it is (--a100 asks for it)",
+                opt_in=True),
 ]
 
 # The two halves of the fused device id, and what the community A100
@@ -182,6 +202,13 @@ FIELDS = [
 DEVID_KEYS = ("pcie_devida", "pcie_devidb")
 CMP_DEVID = 0x20C2
 A100_DEVID = 0x20B5
+# DEVIDB is the second half of the id pair, the SR-IOV/VF id. Every GA100 in the
+# community reference table carries it as DEVIDA + 0x40 (an A100 80GB PCIe reads
+# 0x20B5 / 0x20F5; our cards read 0x20C2 / 0x20C2 because the CMP ships one id in
+# both halves), so `--a100` writes the pair a real A100 has rather than the same
+# id twice. Allspark burns only DEVIDA and calls DEVIDB optional (vGPU only,
+# after the vBIOS flash), which is what `--skip pcie_devidb` reproduces.
+A100_DEVID_B = 0x20F5
 
 # The three Chain-1 media-engine bits the media unlock clears, i.e. what is in the
 # default plan and what `--no-mig` leaves alone (see the long comments on the
@@ -208,6 +235,24 @@ ENGINES = (
 # at all (the boot gate compares the fused device id). Kept for
 # `--set magic_d=...` experiments, where generate.py still warns about it.
 A100_MAGIC_D = 0x00200000
+
+# What `--a100` asks each identity target to become (see the notes on the two
+# device-id fields and on this word for how far each of those values is proven).
+#
+# `rate_select` is here because of the gate, not the id: the host-side unlock
+# applies its rate/geometry overrides only when the PCI device id reads
+# 0x20C2/0x2082, so a card fused to 0x20B5 loses that whole layer at the next
+# cold boot and the eight compute rate selects in chain2 blk78/79 start deciding
+# what the blocks run at -- and they read the 1/32 slot on every die here. An
+# identity change that leaves them alone buys a new name and drops the compute
+# rate, so the two records that clear them ride along; `--skip rate_select`
+# leaves them fused, which is right for anyone widening the driver's id gate
+# instead. FP64 is not part of it either way (column fuse, no FF record).
+A100_TARGETS = {"pcie_devida": A100_DEVID, "pcie_devidb": A100_DEVID_B,
+                "magic_d": A100_MAGIC_D, "rate_select": 0}
+
+#: Every field `--a100` asks for unless `--skip` names it.
+A100_KEYS = DEVID_KEYS + ("magic_d", "rate_select")
 
 BY_KEY = {f.key: f for f in FIELDS}
 

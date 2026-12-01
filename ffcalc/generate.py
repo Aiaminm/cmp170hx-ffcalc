@@ -1,6 +1,7 @@
 from . import ffrecord, ffrows, hardrows
 from .analyze import analyze, replay_blocks, used_ff_rows
-from .optionmap import (A100_DEVID, A100_MAGIC_D, BY_KEY, CMP_DEVID,
+from .optionmap import (A100_DEVID, A100_DEVID_B, A100_KEYS, A100_MAGIC_D,
+                        A100_TARGETS, BY_KEY, CMP_DEVID,
                         DEVID_KEYS, ENGINE_KEYS, ENGINE_PAIR_KEYS, FIELDS,
                         FF_ROW_MAX, FF_ROW_MIN, block_mask, get_bits, set_bits)
 
@@ -11,14 +12,16 @@ from .optionmap import (A100_DEVID, A100_MAGIC_D, BY_KEY, CMP_DEVID,
 # the warning says "reported", not "verified".
 A100_ID_WARNINGS = (
     "pcie_devida/pcie_devidb: rewrites the FUSED device id 0x%04x -> 0x%04x "
-    "(chain2 blk37/38 -> 0x%04x, the records the community conversion burned: "
-    "0x416A0942/0x416A0982, not yet reproduced on our own card). From the next "
+    "and its VF half -> 0x%04x (chain2 blk37/38 -> 0x%04x/0x%04x; the "
+    "conversion report burned DEVIDA and left the VF half out, and neither "
+    "half is reproduced on our own card yet). From the next "
     "cold boot the chip itself is 10de:%04x: lspci, the driver and the vBIOS "
     "boot gate all see an A100, so the card needs an A100 80GB PCIe vBIOS in "
     "its SPI rom to come up (nvflash --save the CMP rom first, only your own "
     "dump counts). Full capability + Gen4 do NOT need this: the default plan "
     "already gives them"
-    % (CMP_DEVID, A100_DEVID, A100_DEVID << 1, A100_DEVID),
+    % (CMP_DEVID, A100_DEVID, A100_DEVID_B, A100_DEVID << 1,
+       A100_DEVID_B << 1, A100_DEVID),
     "pcie_devida/pcie_devidb: this plan adds an invasive step on top of the "
     "fuse burn -- a vBIOS flash. Fused as an A100 while the rom is still the "
     "CMP one, the id mismatch keeps the card from initialising, and if the "
@@ -31,6 +34,29 @@ A100_ID_WARNINGS = (
     "pcie_devida/pcie_devidb: the id can be pointed at another value by a "
     "later chain-2 record (later records win), but only while the card still "
     "boots into a burn window",
+    # The part people forget: the unlocker's overrides are gated on the OLD id,
+    # so changing the identity switches them off. Everything listed here is
+    # measured on this bench, not inferred (README's A100 section and
+    # docs/BURNING.md section 10 carry the readings).
+    "pcie_devida/pcie_devidb: the host-side unlocker applies its overrides only "
+    "when the PCI device id reads 0x%04x/0x%04x, so from the first cold boot as "
+    "0x%04x that whole layer stops -- what that costs, item by item. Compute "
+    "block rate: the eight selects FFMA / FMLA16 / FMLA32 / IMLA0-4 fall back to "
+    "the fuse (0x5, 1/32 rate), and FP64 IS NOT part of that item -- it has its "
+    "own select (ss_dp), whose undo bit is a column fuse no FF record reaches, so "
+    "the two rows this plan burns do not cover it and it keeps needing the SS1 dp "
+    "override like the rest of the list. Memory size is not a loss item either: "
+    "CFG1/LMR are written inside the same gated step, but both cards here read "
+    "81920 MiB, so the wide mapping does not depend on that step. Per-GPC "
+    "SM_RECONFIG stops being written (0x820a40+gpc*4 back to 0, so whatever that "
+    "field says about this die counts again -- we have only ever read a card with "
+    "the step applied, so how many SMs that costs here is unmeasured). And DRAM "
+    "ECC stops being enabled for the boot (ECC_CTRL is written by that step; "
+    "OPT_ECC_EN is fused 0 and the bit lives in a hard row). None of this is "
+    "reversed by the vBIOS flash. Either widen the unlocker's id gate to the new "
+    "id or accept an A100 that runs at 1/32 compute rate, throttled FP64, and "
+    "without ECC"
+    % (CMP_DEVID, 0x2082, A100_DEVID),
 )
 
 # --a100 rewrites the whole PCIe capability declaration word along with the id:
@@ -50,6 +76,21 @@ A100_MAGIC_WARNING = (
     "0x%08x included, is an EXPERIMENTAL guess nobody has read off a real "
     "A100: check it against one (BAR0 0x820520) first, or --skip magic_d to "
     "burn only what the report actually did"
+)
+
+# The two rate records ride along with an identity change (see A100_TARGETS), so
+# the plan says what they cover and what they do not.
+A100_RATE_WARNING = (
+    "rate_select -> 0: two rows, chain2 blk78 whole and blk79's low byte, clear "
+    "the eight compute-block rate selects (FFMA / FMLA16 / FMLA32 / IMLA0-4), "
+    "which read the 1/32 slot (0x5) on every die this repo has read. After this "
+    "the blocks run at what the fuse says rather than at what the host-side "
+    "override says for one boot, so these two rows are the persistent form of "
+    "feat_ovr_sm_spd_0 -- and they are not the whole rate story: FP64's own "
+    "select is a column fuse no FF record reaches, so ss_dp stays where it is. "
+    "blk79's high byte is die-private and stays put, which is why the record "
+    "value is computed per card (docs/BURNING.md section 8). --skip rate_select "
+    "leaves them fused and keeps paying the host-side step every boot"
 )
 
 
@@ -110,10 +151,10 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
     mig_keys = ()
     if a100:
         # Community-reported path: the boot gate that refuses an A100 vBIOS
-        # compares the *fused* device id with the rom's, so the conversion
-        # burns DEVIDA/DEVIDB to 0x20b5 and then flashes an A100 80GB PCIe
-        # vBIOS -- the rom itself stays byte-identical to stock. We have not
-        # walked it on our own card, hence the warnings below.
+        # compares the *fused* device id with the rom's, so the conversion burns
+        # a real A100 80GB PCIe's id pair (DEVIDA 0x20b5, VF half 0x20f5) and
+        # then flashes that SKU's vBIOS -- the rom itself stays byte-identical to
+        # stock. We have not walked it on our own card, hence the warnings below.
         #
         # MAGIC_BITS_D is added on top: the word states what the link may
         # claim, and a card that goes as far as a new identity should not keep
@@ -123,11 +164,10 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
         # --skip/--only are respected here, not just downstream: a target named
         # without any record behind it would leave `sim` reporting an unfilled
         # target for a field this plan was told to leave alone.
-        for key in DEVID_KEYS + ("magic_d",):
+        for key in A100_KEYS:
             if key in skip or (only is not None and key not in only):
                 continue
-            overrides.setdefault(key, A100_MAGIC_D if key == "magic_d"
-                                 else A100_DEVID)
+            overrides.setdefault(key, A100_TARGETS[key])
     if mig:
         # The media-engine floorsweep bits (chain1 blk8[15:11], blk9[2],
         # blk23[3]) are in the plan unless this is `--no-mig`. Nothing else in
@@ -181,6 +221,10 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
             % ("; ".join(why(k) for k in below),
                ("%d GiB (%d FBP)" % (hard["ceiling_gib"], hard["ceiling_fbp"])
                 if hard["ceiling_gib"] is not None else "unknown")))
+
+    # Whether the four FB disable words still mark one FBP set after this burn is
+    # judged below, once it is known which fields the plan actually burns.
+    fb_now = hardrows.disable_consistency(words)
 
     base = {c: dict(b) for c, b in replay_blocks(dump).items()}
     pending = {c: dict(b) for c, b in base.items()}
@@ -238,6 +282,37 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
     # Say what the identity rows in this plan actually do -- a plan file is a
     # burn order, and whoever executes it must not have to know the history.
     in_plan = {key for rec in records for key in rec["fields"]}
+
+    # The other way FB geometry can be wrong, and the one that has nothing to do
+    # with defects: the four disable words are four encodings of one decision
+    # (``fbp_disable`` one bit per FBP, the other three two bits per FBP), and on
+    # every die here they carry the same set, factory and post-burn. A plan that
+    # moves one word and leaves the other three behind switches a partition on
+    # while its FB fabric stays off -- a geometry the boot walk tries to walk and
+    # the hardware cannot present. Judged against what this plan burns, not against
+    # what it merely targets: ``--only`` and ``--skip`` leave targets with no
+    # record behind, and the card ends up in the state the records describe.
+    # Refused when this burn is what breaks the property; a snapshot that arrived
+    # already inconsistent gets analyze()'s warning and no refusal, because no FF
+    # record un-burns the word somebody left behind, and the plan in hand may be
+    # the one that fixes it.
+    fb_after = hardrows.disable_consistency(dict(
+        words, **dict((k, targets[k]) for k in in_plan
+                      if k in hardrows.FB_DISABLE_WORDS)))
+    if fb_now.get("consistent") and not fb_after["consistent"]:
+        want24 = hardrows.expand_per_fbp(fb_after["reference"])
+        raise hardrows.InconsistentFbWords(
+            "this burn leaves the four FB disable words marking different FBP sets "
+            "(%s). They carry one judgement, in two encodings: the set 0x%x is "
+            "0x%x in fbpa/fbio/rop_l2, so name all four in one round (--set "
+            "fbp_disable=0x%x --set fbpa_disable=0x%x --set fbio_disable=0x%x "
+            "--set rop_l2_disable=0x%x), or move none of them. A partition "
+            "declared live with its FB fabric still off is no smaller "
+            "framebuffer, it is a geometry nothing can walk: measured on this "
+            "bench's 8 GB card, the shadow words read the target and GSP-RM "
+            "stopped at PTOP_GFW_BOOT=0x1 with gsp_riscv_status=0"
+            % (hardrows.fmt_fbp_sets(fb_after["sets"]), fb_after["reference"],
+               want24, fb_after["reference"], want24, want24, want24))
     ids_in_plan = [key for key in DEVID_KEYS if key in in_plan]
     if ids_in_plan:
         warnings.extend(A100_ID_WARNINGS)
@@ -269,6 +344,23 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
         # know the value is a guess and what the cheaper alternative was.
         warnings.append(A100_MAGIC_WARNING % (targets["magic_d"],
                                              A100_MAGIC_D))
+    if "rate_select" in in_plan:
+        # The two rows are cheap; what the operator has to know is what they do
+        # and do not cover, and that after this the fuse, not the driver, is
+        # what decides the rate.
+        warnings.append(A100_RATE_WARNING)
+    elif ids_in_plan and rep["current"].get("rate_select"):
+        # Only worth saying when there is something to lose: on a die whose
+        # blk78/79 are already cleared (or absent) the fuse already says "no
+        # throttle" and skipping changes nothing.
+        warnings.append(
+            "rate_select skipped: this plan changes the fused device id, and the "
+            "host-side override that keeps the compute blocks unthrottled is "
+            "gated on the old id (0x%04x/0x%04x), so from the next cold boot the "
+            "eight rate selects in chain2 blk78/79 decide again -- 0x5, the 1/32 "
+            "slot, on every die this repo has read. Either burn those two records "
+            "too, or widen the driver's id gate before the first cold boot after "
+            "this one" % (CMP_DEVID, 0x2082))
 
     # Same reasoning for the media-engine rows: the plan file is a burn order,
     # and these three bits are the only ones in here whose payoff is not
@@ -334,6 +426,13 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
         "targets": {k: "0x%x" % v for k, v in targets.items()},
         "analysis": {
             "usable_fbp": rep["usable_fbp"], "fb_gib": rep["fb_gib"],
+            # What the target declares present and how many of those partitions the
+            # hard rows do not support, plus the four FB disable words as the burn
+            # will leave them: a burn order has to be checkable against the geometry
+            # it claims, not just against the row list.
+            "fb_declared_fbp": rep["fb_declared_fbp"],
+            "fb_phantom_fbp": rep["fb_phantom_fbp"],
+            "fb_words": fb_after,
             "sm_count": rep["sm_count"], "sm_per_gpc": rep["sm_per_gpc"],
             # Whole media/MIG block, same shape `report` prints: which engines
             # are live now and after this plan, what the OPT/STATUS readout
