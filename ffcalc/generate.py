@@ -4,7 +4,7 @@ from .optionmap import (A100_DEVID, A100_DEVID_B, A100_KEYS, A100_MAGIC_D,
                         A100_TARGETS, BY_KEY, CMP_DEVID,
                         DEVID_KEYS, ENGINE_KEYS, ENGINE_PAIR_KEYS, FIELDS,
                         FF_ROW_MAX, FF_ROW_MIN, RECONFIG_BLOCKS, RECONFIG_KEYS,
-                        block_mask, get_bits, set_bits)
+                        block_mask, expand_keys, get_bits, set_bits)
 
 # What the fused-device-id rewrite means, said out loud in every plan that
 # carries it: it is the one burn that changes what the card *is*, and it drags
@@ -57,10 +57,30 @@ A100_ID_WARNINGS = (
     "one. And DRAM "
     "ECC stops being enabled for the boot (ECC_CTRL is written by that step; "
     "OPT_ECC_EN is fused 0 and the bit lives in a hard row). None of this is "
-    "reversed by the vBIOS flash. Either widen the unlocker's id gate to the new "
-    "id or accept an A100 that runs at 1/32 compute rate, throttled FP64, and "
-    "without ECC"
+    "reversed by the vBIOS flash. Two of these items are payable by an FF record "
+    "and which of them THIS plan pays is the next warning; the rest is not "
+    "reachable from an FF record: either widen the unlocker's id gate to the new "
+    "id or accept an A100 with throttled FP64 and no ECC"
     % (CMP_DEVID, 0x2082, A100_DEVID),
+)
+
+# The one part of that bill an FF record can pay, said from the plan's own rows
+# rather than from the default scope: both items are in the default plan because
+# they are the card's own business and not the identity's, so a plan that took one
+# out with --skip has not removed it from the bill, it has only moved it back onto
+# the operator's side of it. An --a100 plan that says "these rows handle it" when
+# its own --skip removed them is the contradiction this warning exists to avoid.
+A100_BILL_WARNING = (
+    "pcie_devida/pcie_devidb: of the two items above an FF record can pay, this "
+    "plan carries %s%s."
+)
+
+#: Said only when the plan actually owes something: the reason leaving one of the
+#: two out is not free, which a plan that carries both does not have to hear.
+A100_BILL_DEBT = (
+    " Both are in the default plan on purpose: the boot that presents the new id "
+    "is the boot that stops the host-side write that was covering for them, so "
+    "what this plan leaves out is paid in SMs or in rate from that boot"
 )
 
 # --a100 rewrites the whole PCIe capability declaration word along with the id:
@@ -82,9 +102,9 @@ A100_MAGIC_WARNING = (
     "burn only what the report actually did"
 )
 
-# The two rate records ride along with an identity change (see A100_TARGETS), so
-# the plan says what they cover and what they do not.
-A100_RATE_WARNING = (
+# The two records that clear the compute rate selects are in the default plan (see
+# the note on the field), so the plan says what they cover and what they do not.
+RATE_WARNING = (
     "rate_select -> 0: two rows, chain2 blk78 whole and blk79's low byte, clear "
     "the eight compute-block rate selects (FFMA / FMLA16 / FMLA32 / IMLA0-4), "
     "which read the 1/32 slot (0x5) on every unburnt die this repo has read. "
@@ -93,8 +113,10 @@ A100_RATE_WARNING = (
     "form of feat_ovr_sm_spd_0 -- and they are not the whole rate story: FP64's "
     "own select is a column fuse no FF record reaches, so ss_dp stays where it is. "
     "blk79's high byte is die-private and stays put, which is why the record "
-    "value is computed per card (docs/BURNING.md section 8). --skip rate_select "
-    "leaves them fused and keeps paying the host-side step every boot"
+    "value is computed per card (docs/BURNING.md section 8). While the unlocker "
+    "runs this changes no measured number -- its override already says full speed "
+    "-- and what it buys is that no boot depends on that step any more; "
+    "--skip rate_select keeps paying it (docs/BURNING.md section 8)"
 )
 
 
@@ -145,8 +167,8 @@ MIG_WARNINGS = (
 # The fourth term of the TPC status equation, said out loud in every plan that
 # carries a piece of it: this is the only burn family here whose *value* is a
 # property of this card's silicon rather than a target someone chose, and the SMs
-# it protects are invisible until the card boots with another id. The readings
-# behind it are docs/BURNING.md section 14.
+# it protects stay invisible while the host-side write cancels the term. The
+# readings behind it are docs/BURNING.md section 14.
 RECONFIG_WARNING = (
     "tpc_reconfig_gpc0..7 (Chain-1 blk24..28): the fused half of the fourth term "
     "of the TPC status equation. Hardware computes STATUS_OPT_TPC_GPCn "
@@ -162,19 +184,33 @@ RECONFIG_WARNING = (
     "do"
 )
 
-# Said once more, differently, when the same plan also rewrites the device id:
-# without that change these rows buy nothing today, and an operator who compares
-# nvidia-smi before and after the burn must not read that as a failed burn.
+# Said once more, differently, when this card's term is being cancelled right now by
+# that host-side write: the SMs these rows protect are invisible today, and an
+# operator who compares nvidia-smi before and after the burn must not read that as a
+# failed burn.
 RECONFIG_OVR_WARNING = (
-    "tpc_reconfig_gpc0..7: this card reads %s SMs today only because the "
-    "host-side unlocker writes SM_RECONFIG_OVR (0x820a40+4*gpc) to 0xff, and it "
-    "gates that write on the PCI id being 0x%04x/0x%04x. This plan takes the id to "
-    "0x%04x, so from the first cold boot the write stops, these bytes start "
-    "disabling TPCs, and a card without these rows comes up short -- the external "
-    "reading of 2026-12-03 is two converted A100s at 118 live SMs against a fuse "
-    "ceiling of 122, the missing 4 SMs exactly their Chain-1 blk26/blk28 RECONFIG "
-    "bytes. Compare the SM count against the plan's own [RECONFIG] section, not "
-    "against today's nvidia-smi"
+    "tpc_reconfig_gpc0..7: this card reads %s SMs today only because the host-side "
+    "unlocker writes SM_RECONFIG_OVR (0x820a40+4*gpc) to 0xff, and it gates that "
+    "write on the PCI id being 0x%04x/0x%04x. In any boot without that write these "
+    "bytes disable TPCs again and the card comes up short of its own fuse ceiling -- "
+    "the external reading of 2026-12-03 is two converted A100s at 118 live SMs "
+    "against a ceiling of 122, the missing 4 SMs exactly their Chain-1 blk26/blk28 "
+    "RECONFIG bytes -- so these rows buy that ceiling, not a number visible today. "
+    "Compare the SM count against the plan's own [RECONFIG] section, not against "
+    "today's nvidia-smi"
+)
+
+# The one sentence of the above that only holds when this plan also rewrites the id:
+# then the boot that stops the cancelling write is the next one, and the rows and the
+# id change have to be in the same round. The number is what this plan's own records
+# cover, not the SM difference it makes today: under a live OVR that difference is 0
+# by construction, and the point of the sentence is what those rows protect.
+RECONFIG_ID_WARNING = (
+    "tpc_reconfig_gpc0..7: this plan also takes the device id to 0x%04x, and the "
+    "unlocker gates that cancelling write on 0x%04x/0x%04x, so the first cold boot "
+    "after this one is the boot where these bytes start counting: the RECONFIG rows "
+    "in this plan are what stands between this card and %d SM(s) of that boot's "
+    "disable, which is why they belong in the same window as the id rows"
 )
 
 
@@ -184,13 +220,26 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
     # occupied or what the current block values are; refuse rather than
     # append records onto already-burnt rows.
     ffrows.require(dump, "generate a burn plan")
-    only = set(only) if only else None
-    skip = set(skip)
+    # Family names count as their members here too, so a programmatic caller and
+    # the CLI agree about what `--skip tpc_reconfig` means.
+    only = set(expand_keys(only)) if only else None
+    skip = set(expand_keys(skip))
     # --a100 adds targets below; copy first so a caller's dict (and a re-used
     # overrides dict) is never rewritten by planning a card.
     overrides = dict(overrides or {})
     mig_keys = ()
-    reconfig_keys = ()
+    # The compute rate selects and the per-GPC RECONFIG bytes are in the default
+    # scope. Both are the fused half of a state the host-side unlocker holds open
+    # with a volatile write it performs every boot (`feat_ovr_sm_spd_0/1` for the
+    # rate, `SM_RECONFIG_OVR` 0x820a40+gpc*4 for the TPC disables), and that write
+    # is gated on the card answering to 0x20c2/0x2082 -- so it is the card's own
+    # situation either way, and an identity change only decides when the host-side
+    # stand-in stops covering for the fuse. Both families cost rows, so `--skip`
+    # opts out of each one exactly as it does for any other field.
+    if "rate_select" not in skip and (only is None or "rate_select" in only):
+        overrides.setdefault("rate_select", 0)
+    reconfig_keys = tuple(key for key in RECONFIG_KEYS
+                          if key not in skip and (only is None or key in only))
     if a100:
         # Community-reported path: the boot gate that refuses an A100 vBIOS
         # compares the *fused* device id with the rom's, so the conversion burns
@@ -209,13 +258,6 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
         for key in A100_KEYS:
             if key in skip or (only is not None and key not in only):
                 continue
-            if key in RECONFIG_KEYS:
-                # No constant to seed: what this byte becomes is a property of the
-                # card, so the family is handed to resolve_targets() as a request
-                # and ffcalc/reconfig.py answers it from this snapshot's readout
-                # (or refuses, with the reason as a warning).
-                reconfig_keys += (key,)
-                continue
             overrides.setdefault(key, A100_TARGETS[key])
     if mig:
         # The media-engine floorsweep bits (chain1 blk8[15:11], blk9[2],
@@ -228,9 +270,8 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
         # told to leave alone.
         mig_keys = tuple(key for key in ENGINE_KEYS
                          if key not in skip and (only is None or key in only))
-    # `--set tpc_reconfig_gpcN=...` asks for a single byte without --a100, which is
-    # what a card fused as an A100 already needs; an explicit request is exactly as
-    # binding as the family and gets the same proof applied to its value.
+    # `--set tpc_reconfig_gpcN=...` names a byte explicitly, which is exactly as
+    # binding as the default request and gets the same proof applied to its value.
     reconfig_keys = tuple(sorted(set(reconfig_keys) | set(
         key for key in overrides if key in RECONFIG_KEYS)))
     rep = analyze(dump, overrides, mig_keys=mig_keys,
@@ -371,6 +412,25 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
     ids_in_plan = [key for key in DEVID_KEYS if key in in_plan]
     if ids_in_plan:
         warnings.extend(A100_ID_WARNINGS)
+        # Which of the two FF-payable items THIS plan pays. Both are in the default
+        # scope, so this is normally "both"; it is said from the plan's own rows
+        # because `--skip` can take either out, and a bill warning that then still
+        # claims them is worse than no warning.
+        paid, owed = [], []
+        if "rate_select" in in_plan:
+            paid.append("the two compute rate records")
+        elif rep["current"].get("rate_select"):
+            owed.append("the 1/32 rate it falls back to")
+        if [key for key in RECONFIG_KEYS if key in in_plan]:
+            paid.append("this card's own RECONFIG records")
+        elif rep["reconfig"]["read"] and rep["reconfig"]["keys"]:
+            owed.append("%d SM(s) of fused RECONFIG disable"
+                        % rep["reconfig"]["counts"]["sm_clearable"])
+        bill = A100_BILL_WARNING % (" and ".join(paid) or "neither of the two",
+                                    ("" if not owed else
+                                     ", and what it leaves unfused here is "
+                                     + " and ".join(owed)))
+        warnings.append(bill + (A100_BILL_DEBT if owed else ""))
         for key in ids_in_plan:
             # A card that already answers to 0x20c2 replays it from its FF
             # records. When it does not, `old` is not the id in use, and the
@@ -403,19 +463,25 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
         # The two rows are cheap; what the operator has to know is what they do
         # and do not cover, and that after this the fuse, not the driver, is
         # what decides the rate.
-        warnings.append(A100_RATE_WARNING)
-    elif ids_in_plan and rep["current"].get("rate_select"):
+        warnings.append(RATE_WARNING)
+    elif rep["current"].get("rate_select"):
         # Only worth saying when there is something to lose: on a die whose
         # blk78/79 are already cleared (or absent) the fuse already says "no
-        # throttle" and skipping changes nothing.
-        warnings.append(
-            "rate_select skipped: this plan changes the fused device id, and the "
-            "host-side override that keeps the compute blocks unthrottled is "
-            "gated on the old id (0x%04x/0x%04x), so from the next cold boot the "
-            "eight rate selects in chain2 blk78/79 decide again -- 0x5, the 1/32 "
-            "slot, on every unburnt die this repo has read. Either burn those two "
-            "records too, or widen the driver's id gate before the first cold boot "
-            "after this one" % (CMP_DEVID, 0x2082))
+        # throttle" and skipping changes nothing. This is a default-scope field, so
+        # the warning does not need an identity change in the plan to be true: what
+        # costs the rate is any boot without the host-side write.
+        msg = ("rate_select skipped: this card's fused selects read 0x%06x, the "
+               "1/32 slot on every unburnt die this repo has read. The host-side "
+               "override (feat_ovr_sm_spd_0/1) hides that today, and it is gated on "
+               "the PCI id being 0x%04x/0x%04x, so in any boot where that write is "
+               "absent -- no unlocker running, or a device id its gate does not "
+               "match -- the eight selects in chain2 blk78/79 decide again and the "
+               "blocks run at 1/32"
+               % (rep["current"]["rate_select"], CMP_DEVID, 0x2082))
+        if ids_in_plan:
+            msg += ("; this plan does change the fused id, so that boot is the next "
+                    "cold boot")
+        warnings.append(msg)
 
     # Same reasoning for the media-engine rows: the plan file is a burn order,
     # and these three bits are the only ones in here whose payoff is not
@@ -472,12 +538,13 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
                 "cleared here stay unreachable from any slice"
                 % targets["sys_pipe_disable"])
 
-    # The RECONFIG rows ride with the identity change (see the constants above), so
-    # they are explained next to it -- and the row cost is worth naming, because
-    # blk24..28 hold nothing else and every one of these blocks carries its own row.
-    # The notes are written from the plan's OWN records: --only/--skip can carry
-    # less of the family than the card justifies, and a burn order that quotes a
-    # record it does not contain stops being checkable (docs/BURNING.md section 14).
+    # The RECONFIG rows are part of the default plan (see the note on the family in
+    # optionmap.py), so they are explained wherever they show up -- and the row cost
+    # is worth naming, because blk24..28 hold nothing else and every one of these
+    # blocks carries its own row. The notes are written from the plan's OWN records:
+    # --only/--skip can carry less of the family than the card justifies, and a burn
+    # order that quotes a record it does not contain stops being checkable
+    # (docs/BURNING.md section 14).
     reconfig_full = rep["reconfig"]
     reconfig_in_plan = [key for key in RECONFIG_KEYS if key in in_plan]
     if reconfig_in_plan:
@@ -490,22 +557,26 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
         reconfig_rc = reconfig.planned_view(reconfig_full, cleared)
         warnings.append(RECONFIG_WARNING)
         warnings.extend(reconfig.plan_notes(reconfig_rc, reconfig_in_plan))
-        if ids_in_plan and reconfig_rc["sm_now"] is not None:
+        if reconfig_rc["sm_now"] is not None:
             if reconfig_rc["counts"]["tpcs_masked"]:
                 warnings.append(RECONFIG_OVR_WARNING
-                                % (reconfig_rc["sm_now"], CMP_DEVID, 0x2082,
-                                   A100_DEVID))
+                                % (reconfig_rc["sm_now"], CMP_DEVID, 0x2082))
+                if ids_in_plan:
+                    warnings.append(RECONFIG_ID_WARNING
+                                    % (A100_DEVID, CMP_DEVID, 0x2082,
+                                       reconfig_rc["counts"]["sm_clearable"]))
             else:
                 # Nothing is masking this card's byte: the SMs are missing today, so
-                # the rows pay off at the next cold boot on their own and the id
-                # change is not what makes them necessary.
-                warnings.append(
-                    "tpc_reconfig_gpc0..7: this card's own status words apply the "
-                    "disable right now (no SM_RECONFIG_OVR masking it), so these "
-                    "rows take %s SMs back at the next cold boot whatever the "
-                    "device id says; the identity change in this plan only removes "
-                    "the one mechanism that could have hidden the difference"
-                    % reconfig_rc["sm_gain"])
+                # the rows pay off at the next cold boot on their own -- no identity
+                # change involved and none needed.
+                msg = ("tpc_reconfig_gpc0..7: this card's own status words apply "
+                       "the disable right now (no SM_RECONFIG_OVR masking it), so "
+                       "these rows take %s SM(s) back at the next cold boot"
+                       % reconfig_rc["sm_gain"])
+                if ids_in_plan:
+                    msg += ("; the identity change in this plan only removes the one "
+                            "mechanism that could have hidden the difference")
+                warnings.append(msg)
         # One row per affected block, always: blk24..28 hold these eight bytes and
         # nothing else the tool knows how to name, so no other record in this plan
         # can carry a RECONFIG bit along for free -- the byte that already reads 0
@@ -520,20 +591,24 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
                 % (rows, ", ".join("chain1 blk%d -> %s"
                                    % (b["block"], b["record"])
                                    for b in reconfig_rc["blocks"])))
-    elif ids_in_plan and reconfig_full["read"] and reconfig_full["keys"]:
-        # The family was asked for and opted out (--skip tpc_reconfig), or asked
-        # for and --only'd down to nothing, while the id change is still in the
-        # plan: the same argument as rate_select's --skip warning, with this card's
-        # own numbers.
-        warnings.append(
-            "tpc_reconfig skipped: this card's own readout justifies %d RECONFIG "
-            "clear(s) (%s) and this plan carries none of them. The identity change "
-            "in this plan is what stops the host-side write of SM_RECONFIG_OVR "
-            "(0x820a40+4*gpc), so from the first cold boot as 0x%x those bytes "
-            "disable %s SM(s) of this die -- see the [RECONFIG] section of "
-            "`report` for which GPCs"
-            % (len(reconfig_full["keys"]), ", ".join(reconfig_full["keys"]),
-               A100_DEVID, reconfig_full["sm_gain"]))
+    elif reconfig_full["read"] and reconfig_full["keys"]:
+        # The family is in the default scope and this plan opted out (--skip
+        # tpc_reconfig, or --only'd down to nothing) while this card's own readout
+        # justifies records: the same argument as rate_select's --skip warning, with
+        # this card's own numbers, and sharper when an id change is in the plan too.
+        msg = ("tpc_reconfig skipped: this card's own readout justifies %d RECONFIG "
+               "clear(s) (%s) and this plan carries none of them. Those bytes stand "
+               "between this die and %d SM(s) in any boot without the host-side write "
+               "of SM_RECONFIG_OVR (0x820a40+4*gpc) -- which is any boot with no "
+               "unlocker running; see the [RECONFIG] section of `report` for which "
+               "GPCs"
+               % (len(reconfig_full["keys"]), ", ".join(reconfig_full["keys"]),
+                  reconfig_full["counts"]["sm_clearable"]))
+        if ids_in_plan:
+            msg += ("; this plan does rewrite the device id, which is exactly what "
+                    "stops that write, so the boot that starts paying for this is "
+                    "the next cold boot")
+        warnings.append(msg)
     analysis_reconfig = (reconfig_rc if reconfig_in_plan else reconfig_full)
 
     return {

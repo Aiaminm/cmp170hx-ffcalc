@@ -172,10 +172,10 @@ class RefusesWhatTheCardDoesNotSupport(unittest.TestCase):
 
     def test_no_readout_says_so_once_for_the_family(self):
         """The sample as shipped was captured before this readout existed: the
-        family is asked for by --a100 and skipped, with one warning naming the
+        default plan asks for the family, so the plan says so once, naming the
         fields and the fix, and no record anywhere in the window."""
         dump = load_dump(SAMPLE)
-        obj = plan(dump, a100=True)
+        obj = plan(dump)
         self.assertEqual(records(obj), [])
         said = " ".join(obj["warnings"])
         self.assertIn("tpc_reconfig_gpc0", said)
@@ -272,10 +272,30 @@ class RefusesWhatTheCardDoesNotSupport(unittest.TestCase):
 class CarriedThroughAPlan(unittest.TestCase):
     """A plan is a burn order, so this has to survive gen, sim and --skip."""
 
-    def test_a100_carries_the_records_before_the_identity_rows(self):
+    def test_the_default_plan_carries_the_family_without_an_identity_change(self):
+        """The bytes cost this die their TPCs in any boot where nothing cancels them,
+        which is a property of the card and not of a planned identity, so the records
+        are not something `--a100` has to be talked into: the same card planned with
+        and without an identity change carries the same RECONFIG records, and the only
+        fields the identity adds are the identity's own."""
+        dump = card({26: 0x0001, 28: 0x0001}, {3: 1, 7: 1})
+        plain, ident = plan(dump), plan(dump, a100=True)
+        self.assertEqual(records(plain), [(1, 26, "0x00000681"),
+                                          (1, 28, "0x00000701")])
+        self.assertEqual(records(ident), records(plain))
+
+        def fields(obj):
+            return set(f for rec in obj["burn"] for f in rec["fields"])
+
+        added = fields(ident) - fields(plain)
+        self.assertTrue(added <= {"pcie_devida", "pcie_devidb", "magic_d"}, added)
+        self.assertIn("pcie_devida", fields(ident))
+        self.assertEqual(simulate(dump, plain)["errors"], [])
+
+    def test_the_chain1_rows_come_before_the_identity_rows(self):
         """Chain-1 before Chain-2 (docs/BURNING.md sections 10 and 14): the fused id
-        is what stops the override write, so a plan that burned the id first and
-        lost power in between would come up short of the rows that protect the
+        is what stops the override write for good, so a plan that burned the id first
+        and lost power in between would come up short of the rows that protect the
         count."""
         obj = plan(card({26: 0x0001, 28: 0x0001}, {3: 1, 7: 1}), a100=True)
         where = dict(((rec["chain"], rec["block"]), rec["row"])
@@ -324,7 +344,8 @@ class CarriedThroughAPlan(unittest.TestCase):
 
     def test_skip_tpc_reconfig_leaves_the_rest_of_a100_alone(self):
         """The family is opt-out-able by name, and opting out may not silently drop
-        the identity or rate rows that --a100 also asks for."""
+        the identity rows that --a100 asks for (or the rate records, which the
+        default plan carries anyway)."""
         dump = card({26: 0x0001, 28: 0x0001}, {3: 1, 7: 1})
         with_reconfig = plan(dump, a100=True)
         without = plan(dump, a100=True, skip=list(RECONFIG_KEYS))
@@ -336,15 +357,18 @@ class CarriedThroughAPlan(unittest.TestCase):
     def test_a_set_value_must_stay_inside_the_attribution(self):
         """--set states a wish, not a fact about the die: asking to clear a bit no
         readout attributes is refused, and asking for less than the card justifies
-        is honoured -- the record keeps what the readout does not explain."""
+        is honoured -- the record keeps what the readout does not explain. The
+        family is in the default scope, so each case narrows the request to the one
+        byte under test rather than relying on nothing else being asked for."""
+        others = [k for k in RECONFIG_KEYS if k != "tpc_reconfig_gpc3"]
         dump = card({26: 0x0103}, {3: 1, 4: 1})
-        obj = plan(dump, overrides={"tpc_reconfig_gpc3": 0x0})
+        obj = plan(dump, overrides={"tpc_reconfig_gpc3": 0x0}, skip=others)
         self.assertEqual(records(obj), [])
         self.assertTrue(any("not what this card's readout supports" in w
                             for w in obj["warnings"]))
         path = os.path.join(tempfile.mkdtemp(), "plan.json")
         rc, out = _quiet(["gen", _write(dump), "--set", "tpc_reconfig_gpc3=0x2",
-                          "-o", path])
+                          "--skip", "tpc_reconfig_gpc4", "-o", path])
         self.assertEqual(rc, 0, out)
         with open(path) as handle:
             obj = json.load(handle)
@@ -355,18 +379,55 @@ class CarriedThroughAPlan(unittest.TestCase):
 
     def test_the_plan_warns_when_the_family_is_skipped(self):
         """`--skip tpc_reconfig` is an exit, not silence: on a card whose own readout
-        asks for these rows, a plan that also rewrites the device id has to say what
-        that exit costs (`--skip rate_select` gets the same treatment)."""
+        asks for these rows, any plan has to say what that exit costs, because the
+        bytes cost the SMs in every boot without the host-side write
+        (`--skip rate_select` gets the same treatment). An identity change in the
+        plan is the one case that says when the write definitely stops."""
         dump = card({26: 0x0101}, {3: 1, 4: 1})
         obj = plan(dump, a100=True, skip=list(RECONFIG_KEYS))
         self.assertEqual(records(obj), [])
         said = " ".join(obj["warnings"])
         self.assertIn("tpc_reconfig skipped", said)
         self.assertIn("tpc_reconfig_gpc3", said)
-        # Without the identity change the exit is free, so nothing is said: a card
-        # that stays a CMP keeps the override that hides these bytes.
+        self.assertIn("rewrite the device id", said)
+        # A card that stays a CMP pays the same price in any boot with no unlocker,
+        # so the exit is not free here either -- it just has no dated deadline.
         obj = plan(dump, skip=list(RECONFIG_KEYS))
-        self.assertNotIn("tpc_reconfig skipped", " ".join(obj["warnings"]))
+        said = " ".join(obj["warnings"])
+        self.assertIn("tpc_reconfig skipped", said)
+        self.assertNotIn("rewrite the device id", said)
+
+    def test_the_warnings_quote_the_sm_count_at_stake_not_today(self):
+        """Under a live SM_RECONFIG_OVR the SM difference this plan makes today is zero
+        by construction -- the status words do not show a term the host is cancelling --
+        so both warnings have to quote what the bytes withhold in a boot without that
+        write (6 SMs here, three TPCs), never that zero."""
+        dump = card({26: 0x0101, 28: 0x0001}, {3: 1, 4: 1, 7: 1}, ovr=0xff)
+        obj = plan(dump, a100=True)
+        self.assertEqual(obj["analysis"]["reconfig"]["sm_gain"], 0)
+        said = " ".join(w for w in obj["warnings"]
+                        if "same window as the id rows" in w)
+        self.assertIn("6 SM(s)", said)
+        said = " ".join(plan(dump, skip=list(RECONFIG_KEYS))["warnings"])
+        self.assertIn("6 SM(s)", said)
+
+    def test_the_identity_bill_only_claims_rows_this_plan_carries(self):
+        """The bill an --a100 plan prints for the identity change has to survive that
+        plan's own `--skip`. The family is in the default scope, so the usual answer is
+        "the plan pays it", but a plan that took the family out still changes the id --
+        and then the bill has to name the SM debt instead of claiming rows that are not
+        in the burn order (`--skip rate_select` gets the same treatment in
+        test_ffcalc)."""
+        dump = card({26: 0x0101, 28: 0x0001}, {3: 1, 4: 1, 7: 1})
+        said = " ".join(w for w in plan(dump, a100=True)["warnings"]
+                        if "an FF record can pay" in w)
+        self.assertIn("this card's own RECONFIG records", said)
+        self.assertNotIn("leaves unfused", said)
+        said = " ".join(w for w in plan(dump, a100=True,
+                                        skip=list(RECONFIG_KEYS))["warnings"]
+                        if "an FF record can pay" in w)
+        self.assertIn("6 SM(s) of fused RECONFIG disable", said)
+        self.assertIn("paid in SMs or in rate from that boot", said)
 
     def test_a_partially_carried_family_quotes_the_record_it_burns(self):
         """--only/--skip can carry less of the family than the card justifies. The
@@ -404,7 +465,9 @@ class PrintedForAHuman(unittest.TestCase):
         self.assertIn("gpc3  chain1 blk26", section)
         self.assertIn("gpc4  chain1 blk26", section)
         self.assertIn("0x0101 -> 0x0000 = 0x00000681", section)
-        self.assertIn("not in this plan", section)
+        # A report shows a card, not a burn order, so the derived record has to say
+        # that the default plan is what would burn it.
+        self.assertIn("the default plan burns this", section)
         self.assertIn("+4", section)
 
     def test_report_of_a_card_without_the_readout_says_why(self):
@@ -412,6 +475,34 @@ class PrintedForAHuman(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("not checked", out)
         self.assertIn("0x820788", out)
+
+    def test_a_plan_names_kept_bits_by_the_reason_they_are_kept(self):
+        """Kept bits of a RECONFIG block come in two kinds and one number cannot
+        tell them apart: a bit the card's readout attributes to nothing (burning it
+        would spend a row on an unexplained bit) and a bit the card does attribute
+        but this plan was told to leave out (`--skip`, i.e. the operator's own
+        decision). Printed as one number the second reads like the first and sends
+        the reader looking for a missing readout. A record the plan does carry also
+        needs no "not in this plan" disclaimer: the kept bits now say that."""
+        dump = card({26: 0x0103}, {3: 1, 4: 1})    # 0x0002: FF bit, no RECONFIG bit
+        path = _write(dump)
+        rc, out = _quiet(["gen", path, "-o", path + ".json",
+                          "--skip", "tpc_reconfig_gpc4"])
+        self.assertEqual(rc, 0)
+        line = [l for l in out.splitlines() if l.strip().startswith("record:")]
+        self.assertEqual(len(line), 1)
+        self.assertIn("0x0103 -> 0x0102 = 0x01020681", line[0])
+        self.assertIn("keeps 0x0002 nothing attributes", line[0])
+        self.assertIn("0x0100 this plan leaves out", line[0])
+        self.assertNotIn("not in this plan", line[0])
+        # Without the skip only the unexplained half is kept, and it is the only
+        # kind the line then has to name.
+        rc, out = _quiet(["gen", path, "-o", path + ".json"])
+        self.assertEqual(rc, 0)
+        line = [l for l in out.splitlines() if l.strip().startswith("record:")]
+        self.assertIn("0x0103 -> 0x0002 = 0x00020681", line[0])
+        self.assertIn("keeps 0x0002 nothing attributes", line[0])
+        self.assertNotIn("leaves out", line[0])
 
 
 def _write(dump):

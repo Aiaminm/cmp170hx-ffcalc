@@ -249,16 +249,22 @@ FIELDS = [
     # holding them. `--set rate_select=0` is the persistent form of what
     # feat_ovr_sm_spd_0 does for one boot; blk79's high byte is die-private and
     # the field width keeps it, which is why the record differs per card.
-    # opt_in (never a default target) but part of what `--a100` asks for, since
-    # that change is what makes the fused value decisive (see A100_TARGETS). Two
-    # rows, burned once here now (this card's rows 335/336: on a cold boot with no
-    # override the eight ss_* words read 0, docs/BURNING.md section 8), and FP64's
-    # own select is a column fuse no FF record reaches, so this can never be the
-    # whole rate story -- FEAT_READOUT_1 keeps exactly its bit (bit6, 0x40) set.
+    # `opt_in` here means "no *_DEFECTIVE floor to derive a target from", not "the
+    # plan has to be talked into it": generate.py seeds 0 in the default scope, so
+    # every card asks for this unless --skip says otherwise. The reason it belongs
+    # to the card itself and not to any identity change is that the eight selects
+    # are the fused half of a state the host-side unlocker only holds open with a
+    # volatile write (feat_ovr_sm_spd_0, re-written every boot); the fuse is what
+    # decides in any boot without that write. Two rows, burned once here now (this
+    # card's rows 335/336: on a cold boot with no override the eight ss_* words
+    # read 0, docs/BURNING.md section 8), and FP64's own select is a column fuse no
+    # FF record reaches, so this can never be the whole rate story --
+    # FEAT_READOUT_1 keeps exactly its bit (bit6, 0x40) set.
     OptionField("rate_select", "NV_FUSE_OPT_SM_SPEED_SELECT",
                 2, 78 * 16, 24, "rate", "",
-                "eight compute-block rate selects; --set rate_select=0x0 "
-                "clears them and leaves FP64 where it is (--a100 asks for it)",
+                "eight compute-block rate selects; the default plan clears them "
+                "(--set rate_select=HEX pins another value, --skip rate_select "
+                "leaves them fused)",
                 opt_in=True),
 ]
 
@@ -285,9 +291,13 @@ ENGINE_KEYS = ("nvdec_disable", "nvjpg_ofa_disable_bit146",
 ENGINE_PAIR_KEYS = ("nvjpg_ofa_disable_bit146", "nvjpg_ofa_disable_bit371")
 
 #: The eight per-GPC RECONFIG bytes (Chain-1 blk24..28), i.e. the whole family.
-#: No constant target: what each byte becomes is computed per card from that
-#: card's own three readouts (Chain-1 replay, 0x820788 family, 0x820c38 family) by
-#: ffcalc/reconfig.py, which is why these keys have no entry in A100_TARGETS.
+#: In the default plan like any other unlock: a byte left fused disables that GPC's
+#: TPC from the boot where nothing cancels it any more, which is a property of this
+#: card, not of any identity change. No constant target either: what each byte
+#: becomes is computed per card from that card's own three readouts (Chain-1 replay,
+#: 0x820788 family, 0x820c38 family) by ffcalc/reconfig.py, which is why these keys
+#: appear in no *_TARGETS table and why a card whose readout does not close loses
+#: the family with the reason as a warning instead of burning a guessed byte.
 RECONFIG_KEYS = tuple("tpc_reconfig_gpc%d" % g for g in range(8))
 #: The address of the volatile half of the same term: the driver writes these to
 #: 0xff to cancel RECONFIG for one boot (`report` reads them back).
@@ -298,9 +308,10 @@ RECONFIG_OVR_KEYS = tuple("tpc_reconfig_ovr_gpc%d" % g for g in range(8))
 RECONFIG_LATCH_KEYS = tuple("tpc_latch_gpc%d" % g for g in range(8))
 
 #: `--skip`/`--only`/`--set` accept a family name for a group of fields that only
-#: move together: `--skip tpc_reconfig` is eight keys, and `--set
-#: tpc_reconfig=0x0` is the way to ask for the RECONFIG clear on a card that is
-#: already fused as an A100 (where `--a100` is not what you are running).
+#: move together: `--skip tpc_reconfig` is eight keys, which is how a plan says it
+#: is not buying the RECONFIG clear this round, and `--set tpc_reconfig=0x0` pins
+#: all eight bytes at once (the per-card derivation still checks the value against
+#: what this card's readout attributes).
 KEY_GROUPS = {"tpc_reconfig": RECONFIG_KEYS}
 
 
@@ -333,29 +344,22 @@ A100_MAGIC_D = 0x00200000
 # What `--a100` asks each identity target to become (see the notes on the two
 # device-id fields and on this word for how far each of those values is proven).
 #
-# `rate_select` is here because of the gate, not the id: the host-side unlock
-# applies its rate/geometry overrides only when the PCI device id reads
-# 0x20C2/0x2082, so a card fused to 0x20B5 loses that whole layer at the next
-# cold boot and the eight compute rate selects in chain2 blk78/79 start deciding
-# what the blocks run at -- and they read the 1/32 slot on every die here. An
-# identity change that leaves them alone buys a new name and drops the compute
-# rate, so the two records that clear them ride along; `--skip rate_select`
-# leaves them fused, which is right for anyone widening the driver's id gate
-# instead. FP64 is not part of it either way (column fuse, no FF record).
+# Identity, and nothing else. The two rate records and the RECONFIG family used to
+# ride along here, which put them under the wrong heading: both clear a state the
+# host-side unlocker only holds open with a volatile write, and it performs that
+# write while the PCI id reads 0x20C2/0x2082 -- so a card that keeps its CMP id
+# depends on that step exactly as much as one taking a new id. Both are in the
+# default plan now (see the notes on those two fields); what the identity changes
+# is when the host-side step stops standing in for the fuse, which is why
+# A100_ID_WARNINGS still itemises the whole bill.
 A100_TARGETS = {"pcie_devida": A100_DEVID, "pcie_devidb": A100_DEVID_B,
-                "magic_d": A100_MAGIC_D, "rate_select": 0}
+                "magic_d": A100_MAGIC_D}
 
-# RECONFIG rides with the identity change for the same reason `rate_select` does:
-# the host-side unlocker writes the per-GPC SM_RECONFIG_OVR (0x820a40+gpc*4) that
-# cancels the fused RECONFIG bytes, and it does that only while the PCI id reads
-# 0x20C2/0x2082. From the first cold boot as 0x20B5 the write stops, the bytes
-# start biting, and the card comes up four SM short of its own fuse ceiling -- on
-# every die whose Chain-1 bytes this repo has read, that is exactly 2 TPCs = 4 SMs
-# (external reading of 2026-12-03: 118 live against 122 allowed on two converted
-# A100s whose blk26/blk28 say GPC3+GPC7). The target is per card, so these keys are
-# in A100_KEYS but not in A100_TARGETS; ffcalc/reconfig.py computes each byte's
-# new value and refuses the whole family when the card's readout does not close.
-A100_KEYS = DEVID_KEYS + ("magic_d", "rate_select") + RECONFIG_KEYS
+#: What `--a100` asks for: the two halves of the id plus the capability word. The
+#: rate selects and the RECONFIG bytes are gone from this list because they are not
+#: conditional on the identity any more -- the default plan asks for them, and
+#: `--skip`/`--only` decide for them as for every other field.
+A100_KEYS = DEVID_KEYS + ("magic_d",)
 
 BY_KEY = {f.key: f for f in FIELDS}
 

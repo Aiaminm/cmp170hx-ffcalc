@@ -55,10 +55,10 @@ def _parse_sets(pairs):
         if "=" not in p:
             raise SystemExit("--set expects key=hex, got %r" % p)
         k, v = p.split("=", 1)
-        # A family name stands for its members: `--set tpc_reconfig=0x0` is the way
-        # to ask for the RECONFIG clear on a card that is fused as an A100 already
-        # (where --a100 is not what you are running), and each member is still
-        # checked against the card's own readout before a row is planned.
+        # A family name stands for its members: `--set tpc_reconfig=0x0` pins all
+        # eight RECONFIG bytes at once instead of letting the card's own readout
+        # set each one, and every member is still checked against that readout
+        # before a row is planned.
         for key in expand_keys([k]):
             if key not in BY_KEY:
                 raise SystemExit("unknown option key %r; known: %s"
@@ -153,7 +153,7 @@ def _print_analysis(rep):
         print("  WARN: %s" % msg)
 
 
-def _print_reconfig(rep):
+def _print_reconfig(rep, from_plan=False):
     """The fourth term of the TPC status equation, per GPC, with what reaches it.
 
     This section exists because `potential SMs` above is computed from
@@ -162,6 +162,10 @@ def _print_reconfig(rep):
     fuses allow. The record values are this card's own -- three readouts have to
     agree on a bit before it is planned, which is why the same command on two dies
     prints different hex (docs/BURNING.md section 14).
+
+    `from_plan` says whether the caller is showing a burn order or just a card: a
+    derived record this plan does not carry has a reason (--skip/--only), while one
+    shown by `report` belongs to no plan yet, and the two read differently.
     """
     rc = rep.get("reconfig")
     if not rc:
@@ -185,7 +189,8 @@ def _print_reconfig(rep):
     if any(e["ovr_read"] and e["ovr"] == 0xff for e in rc["gpc"]):
         print("  SM_RECONFIG_OVR reads 0xff: the host-side unlocker cancels the "
               "whole family this boot, so today's SM count is not what this card "
-              "boots with once its id says A100 and the write stops")
+              "boots with in a boot without that write -- no unlocker running, or "
+              "a device id its gate does not match")
     for e in rc["gpc"]:
         if not e["noteworthy"]:
             continue
@@ -201,14 +206,33 @@ def _print_reconfig(rep):
                    if e["reason"] else "nothing to clear"))))
     asked = rc.get("asked") or []
     for plan in rc["blocks"]:
+        # A record a plan carries needs no disclaimer here: it is in the burn order,
+        # and any bit of that block the plan left alone is named by the `keeps`
+        # clause below. A record `report` shows belongs to no plan at all, so it has
+        # to say where it would come from (docs/BURNING.md section 14).
+        if from_plan or all(key in asked for key in plan["keys"]):
+            note = ""
+        else:
+            note = (" [the default plan burns this; --skip tpc_reconfig "
+                    "leaves it fused]")
+        # Kept bits come in two kinds and the difference is the whole news: "this
+        # card's readout explains none of it" versus "this card explains it and this
+        # plan was told to leave it".
+        keeps = ""
+        if plan["residual"]:
+            unexplained = plan["residual"] & ~plan["not_carried"] & 0xffff
+            declined = plan["residual"] & plan["not_carried"] & 0xffff
+            why = []
+            if unexplained:
+                why.append("0x%04x nothing attributes" % unexplained)
+            if declined:
+                why.append("0x%04x this plan leaves out (--skip/--only)" % declined)
+            if why:
+                keeps = "; keeps " + " and ".join(why)
         print("  record: chain1 blk%d %s -> %s = %s (GPC%s)%s%s"
               % (plan["block"], "0x%04x" % plan["old"], "0x%04x" % plan["new"],
                  plan["record"], "/".join(str(g) for g in plan["gpc"]),
-                 ("; keeps 0x%04x nothing attributes" % plan["residual"])
-                 if plan["residual"] else "",
-                 "" if all(key in asked for key in plan["keys"])
-                 else " [not in this plan: --a100 or --set tpc_reconfig=0x0 asks "
-                      "for it]"))
+                 keeps, note))
 
 
 def _print_runtime(rep):
@@ -730,7 +754,9 @@ def _dispatch(argv=None):
                                   "name counts as its members: `tpc_reconfig` is "
                                   "the eight chain1 RECONFIG bytes)")
     p.add_argument("--skip", help="comma-separated keys to ignore (family names "
-                                  "accepted, as in --only)")
+                                  "accepted, as in --only). The default plan asks "
+                                  "for `rate_select` and the `tpc_reconfig` "
+                                  "family, so --skip is how a plan declines them")
     p.add_argument("--ffrows", metavar="FILE",
                    help="FF rows file to merge before planning "
                         "(see ffcalc mergeff)")
@@ -739,26 +765,17 @@ def _dispatch(argv=None):
                    help="HIGH RISK (community-reported, not reproduced on our "
                         "cards): rewrite the FUSED device id 0x20c2 -> 0x20b5 "
                         "and its VF half -> 0x20f5 (chain2 blk37/38) so an "
-                        "A100 80GB PCIe vBIOS boots, "
-                        "and take the whole MAGIC_BITS_D capability word with "
-                        "it (--skip magic_d for the conversion report's "
-                        "minimum). You then have to flash that vBIOS "
-                        "yourself, and a platform that fails to POST leaves "
-                        "only CH341A recovery. Not needed for full capability "
-                        "+ Gen4: the default plan covers that. It also carries "
-                        "the two records that clear the eight compute rate "
-                        "selects (chain2 blk78/79), because the host-side rate "
-                        "override is gated on the old id and stops applying to "
-                        "a card fused as an A100 -- --skip rate_select leaves "
-                        "them fused (docs/BURNING.md sec 8). It also carries the "
-                        "Chain-1 records that clear this card's own fused RECONFIG "
-                        "TPC disables (chain1 blk24..28, values computed from the "
-                        "card's readout), for the same reason: the host-side write "
-                        "that cancels those bytes is gated on the old id too. "
-                        "--skip tpc_reconfig leaves them fused, which costs the "
-                        "SMs this card's own status words attribute to those "
-                        "bytes; `report`'s [RECONFIG] section names that number "
-                        "per card (docs/BURNING.md sec 14)")
+                        "A100 80GB PCIe vBIOS boots, and take the whole "
+                        "MAGIC_BITS_D capability word with it (--skip magic_d "
+                        "for the conversion report's minimum). You then have to "
+                        "flash that vBIOS yourself, and a platform that fails to "
+                        "POST leaves only CH341A recovery. Identity and nothing "
+                        "more: the two compute-rate records and this card's own "
+                        "RECONFIG clears are in the default plan whether or not "
+                        "the id moves, because the host-side write that hides "
+                        "both is a volatile step this card depends on today "
+                        "(docs/BURNING.md sec 8 and 14). What the id change does "
+                        "cost is itemised in the plan's warnings")
     p.add_argument("--allow-hard-floor", action="store_true",
                    help="with --set: let a target clear a bit that *_DEFECTIVE "
                         "sets. Default is to refuse, because that state is not "
@@ -914,7 +931,7 @@ def _dispatch(argv=None):
                      hard["located"], hard["ff_headroom_gib"]))
         _print_media({"media": a["media"]})   # same shape as `report`
         _print_reconfig({"reconfig": a.get("reconfig"),
-                         "sm_count": a["sm_count"]})
+                         "sm_count": a["sm_count"]}, from_plan=True)
         for msg in obj["warnings"]:
             print("WARN: %s" % msg)
         return 0

@@ -9,7 +9,9 @@
 # nonzero while any card lacks FF rows. Run from the repo root on the card host.
 #   sudo ./scripts/ffscan.sh [--no-mig] [--a100] [collect-dir]
 # Without flags the plan is everything full capability + Gen4 needs, plus the
-# media-engine clear.
+# media-engine clear, the two compute rate selects and this card's own fused
+# RECONFIG bytes (all of them: the host-side unlocker only hides the last two with
+# a write it repeats every boot, so the fuses are the card's own business).
 # The media-engine floorsweep bits (chain1 blk8[15:11], blk9[2], blk23[3]) are ON
 # by default: 5x NVDEC decode, NVJPG0 JPEG decode, OFA0 optical flow, and MIG
 # beyond a single 1g instance, all measured on this bench's card. Pass --no-mig
@@ -37,7 +39,7 @@
 # chain1 blk24..28), 0x820a40+gpc*4 (the override the host-side unlocker writes to
 # 0xff every boot) and 0x820838+gpc*4 (the runtime term this bench's burnt die
 # loses eight SMs to). A snapshot taken before that date has no reading for those
-# words, and `gen --a100` then says so and plans no record for them rather than
+# words, and `gen` then says so and plans no record for them rather than
 # assuming 0 -- re-running this script is what makes the per-card record derivable
 # (docs/BURNING.md section 14).
 set -e

@@ -111,8 +111,9 @@ def resolve_targets(dump, overrides=None, mig_keys=(), reconfig_keys=(),
     They default to 0 like any other burnable field, and they are held to the
     same proof as an explicit ``--set``: no ``STATUS_OPT_*`` readout, no row.
 
-    `reconfig_keys` are the RECONFIG bytes the caller's plan carries (``--a100``
-    asks for the family; ``--set tpc_reconfig_gpc3=0x0`` asks for one). Their
+    `reconfig_keys` are the RECONFIG bytes the caller's plan carries: the default
+    scope asks for the family (``--skip tpc_reconfig`` is how a plan opts out), and
+    ``--set tpc_reconfig_gpc3=0x0`` asks for one byte with a chosen value. Their
     target is the one thing in here that is neither a constant nor a ``*_DEFECTIVE``
     floor: :mod:`ffcalc.reconfig` derives it from this card's three readouts, so a
     card whose readout does not close loses the field here with the reason as the
@@ -129,10 +130,10 @@ def resolve_targets(dump, overrides=None, mig_keys=(), reconfig_keys=(),
     targets = {}
     warnings = []
     violations = []
-    # Asked-for RECONFIG bytes: `--a100` asks for the family, `--set
-    # tpc_reconfig_gpcN=` for one of them. Without the readout the answer is one
-    # warning for the family, not eight for eight fields whose target nobody can
-    # compute, so the whole family is dropped here.
+    # Asked-for RECONFIG bytes: the default scope asks for the family, `--set
+    # tpc_reconfig_gpcN=` for one of them with a chosen value. Without the readout
+    # the answer is one warning for the family, not eight for eight fields whose
+    # target nobody can compute, so the whole family is dropped here.
     asked = set(key for key in RECONFIG_KEYS
                 if key in reconfig_keys or key in overrides)
     if asked and not rc["read"]:

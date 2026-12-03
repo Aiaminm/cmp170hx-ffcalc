@@ -318,13 +318,14 @@ class TestDump(unittest.TestCase):
         rows[free[1]] = ffrecord.encode(2, 79, 0x94B6)
         return dict(self.dump, ff_rows=rows)
 
-    def test_a100_burns_the_rate_selects_its_change_makes_decisive(self):
-        """An identity change switches off the host-side override that holds the
-        blocks at full rate, so from that boot the fused selects decide; the
-        plan carries the two records that make the fuse say "no throttle".
-        blk79's die-private high byte has to survive, hence the per-card value."""
+    def test_the_default_plan_burns_the_rate_selects_the_fuse_already_decides(self):
+        """The eight selects are the fused half of a state the host-side unlocker
+        holds open with a write it repeats every boot, so clearing them belongs to the
+        card and not to any identity change: a plain plan carries the two records that
+        make the fuse say "no throttle", and --a100 changes nothing about them. blk79's
+        die-private high byte has to survive, hence the per-card value."""
         dump = self._throttled_die()
-        obj = plan(dump, a100=True)
+        obj = plan(dump)
         by_block = dict((r["block"], r) for r in obj["burn"] if r["chain"] == 2)
         self.assertEqual(by_block[78]["record"], "0x00001382")
         self.assertEqual(by_block[79]["record"], "0x940013c2")
@@ -333,6 +334,10 @@ class TestDump(unittest.TestCase):
         self.assertIn("rate_select -> 0", warn)
         self.assertIn("FP64", warn)     # what these two rows do NOT cover
         self.assertEqual(simulate(dump, obj)["errors"], [])
+        # an identity change in the plan adds nothing to these two rows
+        ident = dict((r["block"], r["record"]) for r in plan(dump, a100=True)["burn"]
+                     if r["chain"] == 2 and r["block"] in (78, 79))
+        self.assertEqual(ident, {78: "0x00001382", 79: "0x940013c2"})
         # already burnt: nothing left to burn, and no warning about it either
         burnt = self._throttled_die()
         more = sorted(int(r, 0) if isinstance(r, str) else r
@@ -354,15 +359,39 @@ class TestDump(unittest.TestCase):
                      "FP64 IS NOT part of that item", "81920 MiB", "1/32"):
             self.assertIn(must, warn)
 
-    def test_skipping_the_rate_selects_under_a100_names_the_fallback(self):
-        """`--skip rate_select` is a legitimate choice (widen the driver's id
-        gate instead), but the plan has to say what the card then runs at."""
+    def test_skipping_the_rate_selects_names_the_boot_that_pays(self):
+        """`--skip rate_select` is a legitimate choice (keep letting the host-side
+        override pay for it), but the plan has to say what the card then runs at, and
+        when that cover stops. An identity change in the plan is the one case with a
+        date on it: the next cold boot."""
         dump = self._throttled_die()
         obj = plan(dump, a100=True, skip=["rate_select"])
         self.assertFalse([r for r in obj["burn"] if r["block"] in (78, 79)])
         warn = " ".join(obj["warnings"])
         self.assertIn("rate_select skipped", warn)
         self.assertIn("1/32", warn)
+        self.assertIn("the next cold boot", warn)
+        obj = plan(dump, skip=["rate_select"])
+        warn = " ".join(obj["warnings"])
+        self.assertIn("rate_select skipped", warn)
+        self.assertIn("1/32", warn)
+        self.assertNotIn("the next cold boot", warn)
+
+    def test_the_identity_bill_says_what_this_plan_actually_pays(self):
+        """The two items an FF record can pay are default-scope, so an --a100 plan
+        normally carries both -- but the bill may not claim a row its own `--skip`
+        removed, and what it does remove has to be named as still owed from the boot
+        that presents the new id. Nothing is invented either: a card with no RECONFIG
+        readout cannot be told it owes SMs."""
+        dump = self._throttled_die()
+        said = " ".join(plan(dump, a100=True)["warnings"])
+        self.assertIn("this plan carries the two compute rate records", said)
+        self.assertNotIn("leaves unfused", said)      # nothing was taken out
+        self.assertNotIn("RECONFIG records", said)    # no readout, no claim, no debt
+        said = " ".join(plan(dump, a100=True,
+                             skip=["rate_select"])["warnings"])
+        self.assertIn("this plan carries neither", said)
+        self.assertIn("leaves unfused here is the 1/32 rate", said)
 
     def test_magic_d_whole_word_is_opt_in_and_still_experimental(self):
         """MAGIC_BITS_D is a capability declaration, so it is never a default

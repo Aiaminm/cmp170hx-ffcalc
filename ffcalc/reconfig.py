@@ -16,14 +16,15 @@ appended FF record clears it -- which is also why the value of that record has t
 be computed per card. The third term is not alive while FUSE_EN_SW_OVERRIDE
 (0x820040) reads 0, the state every snapshot here was taken in.
 
-Why this rides with `--a100` and not with the default plan: the host-side
-unlocker writes the OVR words to 0xff, which cancels the whole family, and it
-does that only while the PCI id reads 0x20C2/0x2082. A card fused as a CMP
-therefore reads its full SM count and never sees its own RECONFIG bytes; the same
-card fused as an A100 comes up short by exactly the TPCs those bytes name (the
-external pair: 118 live against 122 allowed, from GPC3/GPC7 TPC0 in blk26/blk28).
-Same reason the two rate records ride along -- see docs/BURNING.md sections 10
-and 14.
+Why this is in the default plan and not only with `--a100`: the host-side unlocker
+writes the OVR words to 0xff, which cancels the whole family, and it does that only
+while the PCI id reads 0x20C2/0x2082. As long as that write happens the card reads
+its full SM count and never sees its own RECONFIG bytes -- so the bytes are already
+costing this die their TPCs in every boot without the unlocker, whatever id it
+carries, and a card taking an A100 id loses the cancelling write outright and comes
+up short by exactly the TPCs those bytes name (the external pair: 118 live against
+122 allowed, from GPC3/GPC7 TPC0 in blk26/blk28). Same reasoning as the two rate
+records -- see docs/BURNING.md sections 10 and 14.
 
 Nothing here is copied from another card's record. What a record writes comes from
 this card's own readout, and only where that readout closes:
@@ -508,8 +509,9 @@ def plan_notes(rc, keys):
             "%s: chain1 blk%d 0x%04x -> 0x%04x clears the fused RECONFIG disable of "
             "%s (0x%04x of this block). Evidence: %s. What that is worth: "
             "%s. Nothing changes until SM_RECONFIG_OVR (0x820a40+4*gpc) stops being "
-            "written to 0xff, which is exactly what an identity change does -- these "
-            "rows are what keeps the SM count at the fuse ceiling after it"
+            "written to 0xff -- any boot with no unlocker running, or a device id its "
+            "gate does not match -- which an identity change makes certain; these rows "
+            "are what keeps the SM count at the fuse ceiling after that"
             % ("/".join(named), plan["block"], plan["old"], plan["new"],
                plan["tpcs"], plan["mask"],
                " and ".join(_EVIDENCE[name] for name in plan["evidence"]), paid))
