@@ -1,5 +1,7 @@
 # FF 熔丝烧写操作规程
 
+> English: [BURNING_en.md](BURNING_en.md)（章节与本文件一一对应；README 的英文版见 [../README_en.md](../README_en.md)）
+
 熔丝烧写**物理不可逆**，错误目标值最坏导致整卡报废。本文件是 `python -m ffcalc.burntool` 的执行依据：寄存器与命令值、写窗口判据、断言顺序、锁死恢复、熔丝与运行时状态的边界。所有数值均为本仓库在自己卡上读出的实测值；未实测的项目在标题或正文中明确标注，不作为依据。
 
 > 三道闸缺一不可：`ffcalc verify`（UUID / fingerprint / 回放）、burntool 的离线核验（行占用、old 值、重编码、FF 范围）、烧写现场逐行回读对快照。任何一道不满足即停止，不允许绕过。

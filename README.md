@@ -1,5 +1,7 @@
 # ffcalc — GA100 CMP 170HX 熔丝解锁预计算工具
 
+> English: [README_en.md](README_en.md)（章节与本文件一一对应；烧写规程的英文版见 [docs/BURNING_en.md](docs/BURNING_en.md)）
+
 [kate-land GA100 VFI 研究](https://blog.kate.land/posts/using-voltage-glitching-to-unlock-the-a100/)的离线辅助实现：只读采集、潜力分析、烧写计划生成、回放核验，以及可选的断言式烧写执行。纯 Python 标准库，采集端附加一个自卸载的内核探测模块；与 cmpunlocker 无代码依赖。
 
 > **熔丝烧写物理不可逆，错误目标值最坏导致整卡报废。** 计划、核验与烧写的每一道断言都必须真实成立；数据须交叉核对（`verify` / `sim` / 外部读行工具 / 另一张已知好卡），任一不符即停止。烧写执行的风险由操作者承担。
@@ -266,6 +268,7 @@ samples/gen_probe_c.py         从地址表生成 ffprobe.c
 samples/build_sample.py        构造测试样本快照
 scripts/ffscan.sh              一键采集与分析
 docs/BURNING.md                烧写操作规程、寄存器实测值、运行时状态表
+README_en.md / docs/BURNING_en.md  上述两份文档的英文版
 tests/                         unittest，无外部依赖
 ```
 
