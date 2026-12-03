@@ -1,9 +1,10 @@
-from . import ffrecord, ffrows, hardrows
+from . import ffrecord, ffrows, hardrows, reconfig
 from .analyze import analyze, replay_blocks, used_ff_rows
 from .optionmap import (A100_DEVID, A100_DEVID_B, A100_KEYS, A100_MAGIC_D,
                         A100_TARGETS, BY_KEY, CMP_DEVID,
                         DEVID_KEYS, ENGINE_KEYS, ENGINE_PAIR_KEYS, FIELDS,
-                        FF_ROW_MAX, FF_ROW_MIN, block_mask, get_bits, set_bits)
+                        FF_ROW_MAX, FF_ROW_MIN, RECONFIG_BLOCKS, RECONFIG_KEYS,
+                        block_mask, get_bits, set_bits)
 
 # What the fused-device-id rewrite means, said out loud in every plan that
 # carries it: it is the one burn that changes what the card *is*, and it drags
@@ -48,9 +49,12 @@ A100_ID_WARNINGS = (
     "override like the rest of the list. Memory size is not a loss item either: "
     "CFG1/LMR are written inside the same gated step, but both cards here read "
     "81920 MiB, so the wide mapping does not depend on that step. Per-GPC "
-    "SM_RECONFIG stops being written (0x820a40+gpc*4 back to 0, so whatever that "
-    "field says about this die counts again -- we have only ever read a card with "
-    "the step applied, so how many SMs that costs here is unmeasured). And DRAM "
+    "SM_RECONFIG stops being written (0x820a40+gpc*4 back to 0), so the fused "
+    "fourth term of the TPC status equation starts counting on its own; that "
+    "term is a Chain-1 byte (docs/BURNING.md section 14), so unlike FP64 and ECC "
+    "it is burnable -- what this card's own readout says about it and what this "
+    "plan does about it is the [RECONFIG] section plus the warning below this "
+    "one. And DRAM "
     "ECC stops being enabled for the boot (ECC_CTRL is written by that step; "
     "OPT_ECC_EN is fused 0 and the bit lives in a hard row). None of this is "
     "reversed by the vBIOS flash. Either widen the unlocker's id gate to the new "
@@ -103,6 +107,7 @@ A100_RATE_WARNING = (
 # README.
 MIG_WARNINGS = (
     "nvdec_disable/nvjpg_ofa_disable_bit146/bit371: these are Chain-1 (TOP_FS) "
+
     "floorsweep bits, not a driver check for 10de:20c2 and not a VBIOS lock. "
     "That the units are really here is read out, not assumed: this snapshot has "
     "STATUS_OPT_* == OPT_DISABLE for them, and hardware computes STATUS_OPT = "
@@ -137,6 +142,42 @@ MIG_WARNINGS = (
 )
 
 
+# The fourth term of the TPC status equation, said out loud in every plan that
+# carries a piece of it: this is the only burn family here whose *value* is a
+# property of this card's silicon rather than a target someone chose, and the SMs
+# it protects are invisible until the card boots with another id. The readings
+# behind it are docs/BURNING.md section 14.
+RECONFIG_WARNING = (
+    "tpc_reconfig_gpc0..7 (Chain-1 blk24..28): the fused half of the fourth term "
+    "of the TPC status equation. Hardware computes STATUS_OPT_TPC_GPCn "
+    "(0x820c38+4n) = OPT_TPC_GPCn_DISABLE | TPC_GPCn_DEFECTIVE | CTRL_OPT | "
+    "(OPT_TPC_RECONFIG (0x820788+4n) & ~SM_RECONFIG_OVR (0x820a40+4n)), so a card "
+    "can run below the SM ceiling the DISABLE/DEFECTIVE words allow and a Chain-1 "
+    "record is the only FF lever on that fourth term. Nothing is copied here: a "
+    "bit is planned where this snapshot's Chain-1 byte and that GPC's 0x820788 "
+    "register agree and that GPC's status word admits it -- or is blocked from "
+    "admitting it by SM_RECONFIG_OVR or by the GPC being switched off, and those "
+    "two cases are booked as insurance and named per GPC in the [RECONFIG] "
+    "section, so the record value differs per card the way the die's own defects "
+    "do"
+)
+
+# Said once more, differently, when the same plan also rewrites the device id:
+# without that change these rows buy nothing today, and an operator who compares
+# nvidia-smi before and after the burn must not read that as a failed burn.
+RECONFIG_OVR_WARNING = (
+    "tpc_reconfig_gpc0..7: this card reads %s SMs today only because the "
+    "host-side unlocker writes SM_RECONFIG_OVR (0x820a40+4*gpc) to 0xff, and it "
+    "gates that write on the PCI id being 0x%04x/0x%04x. This plan takes the id to "
+    "0x%04x, so from the first cold boot the write stops, these bytes start "
+    "disabling TPCs, and a card without these rows comes up short -- the external "
+    "reading of 2026-12-03 is two converted A100s at 118 live SMs against a fuse "
+    "ceiling of 122, the missing 4 SMs exactly their Chain-1 blk26/blk28 RECONFIG "
+    "bytes. Compare the SM count against the plan's own [RECONFIG] section, not "
+    "against today's nvidia-smi"
+)
+
+
 def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
          allow_hard_floor=False):
     # Without a complete FF-row snapshot we cannot know which rows are
@@ -149,6 +190,7 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
     # overrides dict) is never rewritten by planning a card.
     overrides = dict(overrides or {})
     mig_keys = ()
+    reconfig_keys = ()
     if a100:
         # Community-reported path: the boot gate that refuses an A100 vBIOS
         # compares the *fused* device id with the rom's, so the conversion burns
@@ -167,6 +209,13 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
         for key in A100_KEYS:
             if key in skip or (only is not None and key not in only):
                 continue
+            if key in RECONFIG_KEYS:
+                # No constant to seed: what this byte becomes is a property of the
+                # card, so the family is handed to resolve_targets() as a request
+                # and ffcalc/reconfig.py answers it from this snapshot's readout
+                # (or refuses, with the reason as a warning).
+                reconfig_keys += (key,)
+                continue
             overrides.setdefault(key, A100_TARGETS[key])
     if mig:
         # The media-engine floorsweep bits (chain1 blk8[15:11], blk9[2],
@@ -179,7 +228,13 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
         # told to leave alone.
         mig_keys = tuple(key for key in ENGINE_KEYS
                          if key not in skip and (only is None or key in only))
-    rep = analyze(dump, overrides, mig_keys=mig_keys)
+    # `--set tpc_reconfig_gpcN=...` asks for a single byte without --a100, which is
+    # what a card fused as an A100 already needs; an explicit request is exactly as
+    # binding as the family and gets the same proof applied to its value.
+    reconfig_keys = tuple(sorted(set(reconfig_keys) | set(
+        key for key in overrides if key in RECONFIG_KEYS)))
+    rep = analyze(dump, overrides, mig_keys=mig_keys,
+                  reconfig_keys=reconfig_keys)
     targets = rep["targets"]
     warnings = list(rep["warnings"])
     words = dump["option_words"]
@@ -417,6 +472,70 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
                 "cleared here stay unreachable from any slice"
                 % targets["sys_pipe_disable"])
 
+    # The RECONFIG rows ride with the identity change (see the constants above), so
+    # they are explained next to it -- and the row cost is worth naming, because
+    # blk24..28 hold nothing else and every one of these blocks carries its own row.
+    # The notes are written from the plan's OWN records: --only/--skip can carry
+    # less of the family than the card justifies, and a burn order that quotes a
+    # record it does not contain stops being checkable (docs/BURNING.md section 14).
+    reconfig_full = rep["reconfig"]
+    reconfig_in_plan = [key for key in RECONFIG_KEYS if key in in_plan]
+    if reconfig_in_plan:
+        cleared = {}
+        for rec in records:
+            if rec["chain"] == reconfig.CHAIN and rec["block"] in RECONFIG_BLOCKS:
+                old, new = int(rec["old"], 0), int(rec["new"], 0)
+                cleared[rec["block"]] = ((cleared.get(rec["block"], 0)
+                                          | ((old ^ new) & ~new)) & 0xffff)
+        reconfig_rc = reconfig.planned_view(reconfig_full, cleared)
+        warnings.append(RECONFIG_WARNING)
+        warnings.extend(reconfig.plan_notes(reconfig_rc, reconfig_in_plan))
+        if ids_in_plan and reconfig_rc["sm_now"] is not None:
+            if reconfig_rc["counts"]["tpcs_masked"]:
+                warnings.append(RECONFIG_OVR_WARNING
+                                % (reconfig_rc["sm_now"], CMP_DEVID, 0x2082,
+                                   A100_DEVID))
+            else:
+                # Nothing is masking this card's byte: the SMs are missing today, so
+                # the rows pay off at the next cold boot on their own and the id
+                # change is not what makes them necessary.
+                warnings.append(
+                    "tpc_reconfig_gpc0..7: this card's own status words apply the "
+                    "disable right now (no SM_RECONFIG_OVR masking it), so these "
+                    "rows take %s SMs back at the next cold boot whatever the "
+                    "device id says; the identity change in this plan only removes "
+                    "the one mechanism that could have hidden the difference"
+                    % reconfig_rc["sm_gain"])
+        # One row per affected block, always: blk24..28 hold these eight bytes and
+        # nothing else the tool knows how to name, so no other record in this plan
+        # can carry a RECONFIG bit along for free -- the byte that already reads 0
+        # is the only case that costs no row, and that one is not planned at all.
+        rows = len(reconfig_rc["blocks"])
+        if rows:
+            warnings.append(
+                "row cost of the RECONFIG clear on this card: %d FF row(s), one "
+                "per Chain-1 block whose byte this card's readout explains "
+                "(%s); blk24..28 carry no other field this plan moves, so nothing "
+                "rides along for free"
+                % (rows, ", ".join("chain1 blk%d -> %s"
+                                   % (b["block"], b["record"])
+                                   for b in reconfig_rc["blocks"])))
+    elif ids_in_plan and reconfig_full["read"] and reconfig_full["keys"]:
+        # The family was asked for and opted out (--skip tpc_reconfig), or asked
+        # for and --only'd down to nothing, while the id change is still in the
+        # plan: the same argument as rate_select's --skip warning, with this card's
+        # own numbers.
+        warnings.append(
+            "tpc_reconfig skipped: this card's own readout justifies %d RECONFIG "
+            "clear(s) (%s) and this plan carries none of them. The identity change "
+            "in this plan is what stops the host-side write of SM_RECONFIG_OVR "
+            "(0x820a40+4*gpc), so from the first cold boot as 0x%x those bytes "
+            "disable %s SM(s) of this die -- see the [RECONFIG] section of "
+            "`report` for which GPCs"
+            % (len(reconfig_full["keys"]), ", ".join(reconfig_full["keys"]),
+               A100_DEVID, reconfig_full["sm_gain"]))
+    analysis_reconfig = (reconfig_rc if reconfig_in_plan else reconfig_full)
+
     return {
         "sku": dump["sku"],
         "source": dump["source"],
@@ -438,6 +557,12 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
             # are live now and after this plan, what the OPT/STATUS readout
             # proved, and whether the software override route was even alive.
             "media": rep["media"],
+            # Same reason `report` shows it: the SM numbers this plan moves are the
+            # RECONFIG ones, and `sm_count` above cannot show that gap. Narrowed to
+            # this plan's records when the plan carries the family (so the record
+            # values in here are the ones in `burn`), the card's whole justified
+            # readout when it carries none of them.
+            "reconfig": analysis_reconfig,
             "nvlink_ok": rep["nvlink_ok"], "pcie_gen4_ok": rep["pcie_gen4_ok"],
             # The hard-row side of the same question: what the silicon allows
             # regardless of this plan, what the FF pool can still buy, and what

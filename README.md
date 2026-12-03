@@ -27,7 +27,7 @@
 | `burntool burn plan.json --dump dump.json --bdf … [--rows 315] [--force] [--yes]` | 断言式烧写（`docs/BURNING.md` §5） |
 | `burntool swiff plan.json [--dump …] [--rows …]` | 把计划记录作为易失 IFF 熔丝应用于本次启动，冷启动即撤销（`docs/BURNING.md` §6；实测在本台架的卡上不生效） |
 
-常用参数：`--set fbp_disable=0x840` 钉目标值；`--only` / `--skip` 过滤字段（四个 FB 字段是一个判断的四种写法，要动就一起给：`--only fbp_disable,fbpa_disable,fbio_disable,rop_l2_disable`，只给 `fbp_disable` 的计划会被拒绝）；`--no-mig` 把媒体引擎三位退回出厂态；`--allow-hard-floor` 允许目标值低于出厂缺陷底线（默认拒绝，见「硬行与 RIR」）。
+常用参数：`--set fbp_disable=0x840` 钉目标值（值的文法与快照一致：`0x` 前缀是十六进制，裸数是十进制，坏值 `FAIL` 而不是 traceback）；`--only` / `--skip` 过滤字段（四个 FB 字段是一个判断的四种写法，要动就一起给：`--only fbp_disable,fbpa_disable,fbio_disable,rop_l2_disable`，只给 `fbp_disable` 的计划会被拒绝）；三个参数都接受家族名，`tpc_reconfig` 指的是那八个 per-GPC RECONFIG 字段（`docs/BURNING.md` §14）；`--no-mig` 把媒体引擎三位退回出厂态；`--allow-hard-floor` 允许目标值低于出厂缺陷底线（默认拒绝，见「硬行与 RIR」）。
 
 ## 计划范围
 
@@ -38,11 +38,11 @@
 | 默认 | `fbp/fbio/fbpa/gpc/tpc/pes/rop_l2/nvlink/sys_pipe` + PCIe Gen3/4 + 三个媒体引擎 floorsweep 位段 | 80 GiB + 全 SM + NVLink + Gen4 + 5 × NVDEC / NVJPG0 / OFA0 + MIG `8g/4g/2g/1g`，卡仍为 `CMP 170HX`（"全 SM"的含义与三块 die 的实测余量见下文"硬行与 RIR"） | 媒体引擎不可逆；不碰 vBIOS |
 | `--no-mig` | 从默认里去掉那三位 | 媒体引擎保持出厂关闭，MIG 仍是单一 `1g`；其余照旧 | — |
 | `--mig` | 与默认完全相同（把三位显式写出来而已） | 同默认 | 老脚本与手写命令行仍可给 |
-| `--a100` | 熔丝 device id 两半 + `MAGIC_BITS_D` 整字 + 八个计算块速率档（`rate_select`） | 卡自称 A100，并带上换身份后必须由熔丝决定的那两条速率记录（`--skip rate_select` 去掉） | 一次侵入式 vBIOS 刷写；平台需 128 GB MMIO 窗口；POST 失败只能离线刷 SPI；换身份后主机侧那套易失解锁（八个速率选择子之外的 FP64、ECC、per-GPC SM_RECONFIG）需按新 devId 放宽门槛；显存容量不受影响（实测 81920 MiB） |
+| `--a100` | 熔丝 device id 两半 + `MAGIC_BITS_D` 整字 + 八个计算块速率档（`rate_select`） + 该卡 chain1 `blk24..28` 里烧着的 per-GPC RECONFIG 位（`tpc_reconfig`） | 卡自称 A100，并带上换身份之后必须由熔丝自己决定的那两条速率记录（`--skip rate_select` 去掉）与按本卡读数派生的 RECONFIG 记录（`--skip tpc_reconfig` 去掉） | 一次侵入式 vBIOS 刷写；平台需 128 GB MMIO 窗口；POST 失败只能离线刷 SPI；换身份后主机侧那套易失解锁（八个速率选择子之外的 FP64、ECC、每 GPC 的 `SM_RECONFIG` 抵消）需按新 devId 放宽门槛——RECONFIG 那几条正是因为这一步会被撤掉才需要烧（`docs/BURNING.md` §14）；显存容量不受影响（实测 81920 MiB） |
 
 媒体引擎三位现在是默认的一部分（`--mig` 只是把它显式写出来，`--no-mig` 才退出）。改默认的理由只有两条，且都是本机量出来的：收益已验证（5 路 NVDEC 硬件解码、NVJPG0、OFA0、MIG 多实例），而代价在同一轮里更便宜——与能力记录同轮时这些位搭在正被重写的块里，通常只多 1 行，事后再补是 3 行（两张已解锁卡实测），少一轮也就少一次进出写窗口。
 
-`--no-mig` 与 `--a100` 互不相干，先后无关：引擎位在 chain1，`--a100` 带的身份字、能力字与两条速率记录都在 chain2，两边不重叠，因此合成一份计划不会互相改写。
+`--no-mig` 与 `--a100` 互不相干，先后无关：引擎位在 chain1，`--a100` 带的身份字、能力字与两条速率记录都在 chain2，两边不重叠，因此合成一份计划不会互相改写。`--a100` 带的 RECONFIG 记录也在 chain1，但落在 `blk24..28`，与媒体引擎那几个块不重叠；计划按链再按块排序，于是它们排在 chain2 的身份记录之前——这个先后是有内容的，见 `docs/BURNING.md` §14。
 
 ## 使用流程
 
@@ -55,7 +55,7 @@ sudo bash scripts/ffscan.sh --no-mig     # 媒体引擎保持出厂关闭
 sudo bash scripts/ffscan.sh --a100       # 追加身份改写（--no-magic-d 只改 devid）
 ```
 
-脚本构建 `ffprobe.ko`，对每张 CMP 170HX（device `0x20c2`；已改写身份的为 `0x20b5`，两种都识别）读取 106 个寄存器，并按 `CMD_READ` 读出全部 512 物理熔丝行（只写 `FUSEADDR`/`FUSECTRL`；控制器非 IDLE 则中止并如实报 partial），随后关联 UUID 并出表：
+脚本构建 `ffprobe.ko`，对每张 CMP 170HX（device `0x20c2`；已改写身份的为 `0x20b5`，两种都识别）读取 130 个寄存器，并按 `CMD_READ` 读出全部 512 物理熔丝行（只写 `FUSEADDR`/`FUSECTRL`；控制器非 IDLE 则中止并如实报 partial），随后关联 UUID 并出表。读表 2026-12-03 起含 per-GPC 的 `RECONFIG(0x820788+gpc*4)` / `RECONFIG_OVR(0x820a40+gpc*4)` / `0x820838+gpc*4` 三族（`docs/BURNING.md` §14）；这之前采的快照没有那三族读数，工具对它们一律报"未读"而不是按 0 处理，重采之后才会出 RECONFIG 的判定与记录：
 
 ```
 card UUID                                BDF           FB now->max    SM  FP         plan
@@ -86,7 +86,7 @@ GPU-38bbb4b3-…-0cce33417b95              0000:05:00.0  80->80 GiB    124 fc497
 | `old` → `new` | 该 16-bit 块由真实 FF 快照回放出的当前值 → 烧后有效值；相邻字段的块合并为一条记录 |
 | `fields` | 该记录在该块内真正改动了哪些 option word 的位，即烧它的理由 |
 
-顶层另有 `uuid` / `fingerprint`（计划身份）、`targets`（各 option word 目标值）、`analysis`（FB/SM 潜力、`analysis.media` 媒体引擎与 MIG——默认计划就带，`--no-mig` 时其中 `planned` 为假——以及 `analysis.hard` 硬行天花板）、`warnings`。
+顶层另有 `uuid` / `fingerprint`（计划身份）、`targets`（各 option word 目标值）、`analysis`（FB/SM 潜力、`analysis.media` 媒体引擎与 MIG——默认计划就带，`--no-mig` 时其中 `planned` 为假——`analysis.hard` 硬行天花板，以及 `analysis.reconfig` 那条 TPC 等式的四项与派生记录：本计划带这几条时它按本计划实际带的记录收窄，记录值与 `burn` 一致；一条不带时给的是本卡能论证的完整读表，§14）、`warnings`。
 
 `cards/<uuid>.json` 是完整快照，计划由它推出：
 
@@ -96,7 +96,7 @@ GPU-38bbb4b3-…-0cce33417b95              0000:05:00.0  80->80 GiB    124 fc497
 | `sku` | `8gb` / `10gb`，决定每个 FBP 的折算容量 |
 | `ff_rows` | 全部 512 行快照（0–221 出厂 OTP、222–487 FF、488–507 IFF）；未烧行值为 0。计划的存在性与正确性完全依赖该字段覆盖完整。行号键落盘为 3 位补零十进制 `"000"`–`"511"`（落盘 JSON 按字典序排键，补零后字典序即行号序，逐行核对时顺序不误导；老的不补零键与 `0x` 键照常可读，同一行两种拼法值不同则拒绝，下次 `mergeff` 就地补零）；值支持 `"0x0fe805c1"` 与 `267006913` 两种写法（裸数字含前导零一律按十进制），读取统一经 `ffcalc/dump.py` 归一化；新写入统一为 `0x%08x` |
 | `option_words` | 当前有效值（`status` 优先于 `fused`，含 `*_defective` 底线）；`xxx__fused` 表示二者不一致 |
-| `info` | 只读状态字：熔丝宏（`crc_status`、`efp_status`、`dis_program`、`dsov_status`、`fuse_debugctrl`、`fuse_debugctrl_plm`、`priv_mask`、`plm_fuse_wdata`、`wdata_wr_secure`、`iff_record`、`en_sw_override`）、feature-override 岛（`feat_ovr_*`、`feat_readout_1`）、融合速率档（`ss_*`）、ECC（`opt_ecc_en`、`ecc_ctrl`）、显存几何（`fbpa_cfg1`、`mmu_lmr`、`cstatus_ramamount`）、板级（`gfw_boot`、`opt_pcie_lane_*`、`hbm_pll_*`）、媒体引擎 `OPT_*`/`STATUS_OPT_*` 对 |
+| `info` | 只读状态字：熔丝宏（`crc_status`、`efp_status`、`dis_program`、`dsov_status`、`fuse_debugctrl`、`fuse_debugctrl_plm`、`priv_mask`、`plm_fuse_wdata`、`wdata_wr_secure`、`iff_record`、`en_sw_override`）、feature-override 岛（`feat_ovr_*`、`feat_readout_1`）、融合速率档（`ss_*`）、ECC（`opt_ecc_en`、`ecc_ctrl`）、显存几何（`fbpa_cfg1`、`mmu_lmr`、`cstatus_ramamount`）、板级（`gfw_boot`、`opt_pcie_lane_*`、`hbm_pll_*`）、媒体引擎 `OPT_*`/`STATUS_OPT_*` 对、每 GPC 的 TPC 四项（`tpc_reconfig_gpcN` = `0x820788+gpc*4`、`tpc_reconfig_ovr_gpcN` = `0x820a40+gpc*4`、`tpc_latch_gpcN` = `0x820838+gpc*4`，§14）。地址表里也有本仓库一次都没读到过的地址（那一族的位段出自外部读数）：BAR0 未实现处读回 `0xBADFxxxx`，快照原样保存，消费端一律按"未读"处理而不是当一个值 |
 | `read_only` | 本次采集是否零写入（执行过 `CMD_READ` 则为 false） |
 
 `collected/` 为原始留档：`bar0map.tsv`（BDF、BAR0 物理基址、UUID）、`probe_<bdf>.txt`（dmesg 摘录，`FFPROBE <名字> <地址> <值>`；`ffrow.<n>` 即第 n 行，`ffrow_error` 表示读行中止）、`kprobe/`（模块源码与产物）。这些与 `cards/`、`plans/` 都是运行产物，不提交。
@@ -129,7 +129,7 @@ python3 -m ffcalc.burntool burn   plans/<uuid>.burn.json --dump cards/<uuid>.jso
 
 FF 记录决定资源集合（可用 FBP/GPC/TPC/PES/ROP-L2、NVLink、SYS_PIPE、媒体引擎、PCIe 代际、熔丝 device id）。计算速率档、ECC 开关、显存几何映射不由 FF 池承载，而是每次启动由主机侧解锁程序写入的易失寄存器，断电或驱动内 FLR 后回到出厂值。两层互不蕴含：本仓库的卡 `OPT_ECC_EN` 熔丝为 0，而 `ECC_CTRL` 在本启动报使能；速率选择字仍是出厂值，而计算块不节流。
 
-`report` 的 `[Runtime state (BAR0, this boot)]` 段输出后者，实测读数与逐条解释见 `docs/BURNING.md` §8。快照缺字时该项显示 `not read`，不以 0 填充。
+`report` 的 `[Runtime state (BAR0, this boot)]` 段输出后者，实测读数与逐条解释见 `docs/BURNING.md` §8。快照缺字时该项显示 `not read`，不以 0 填充。TPC 那一侧还有一层不属于这两层的（那条 `STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~OVR)` 等式），`report` 用 `[RECONFIG]` 段单独打印该卡的四项读数与派生记录，见 `docs/BURNING.md` §14。
 
 ## 硬行与 RIR（容量天花板的另一半）
 
@@ -141,7 +141,7 @@ FF 记录决定资源集合（可用 FBP/GPC/TPC/PES/ROP-L2、NVLink、SYS_PIPE�
 - **只含 option words 的快照不能判别**：`ffscan.sh FFROWS=0`（忙卡）写出的快照没有出厂行。这种快照不会被当成"全零阵列"（那会把"没读到"错报成"不在硬行里"），而是被排除并在表头点名；若整批都没有出厂行，`defmap` 直接 `FAIL`。
 - **四个寄存器一份判断**：`fbp_defective` 是 12 位掩码，`fbpa`/`fbio`/`rop_l2_defective` 是 24 位、每个 FBP 占两位（FBP i = bit 2i、2i+1）。实测三张卡三者都折算回同一个 FBP 集合，故 `report` 用它做不依赖额外数据的快照自检；不等值时打印 `CROSS-CHECK FAILS`（`samples/blog_card_example.json` 的 fbio/rop_l2 就不是成对编码，该样本只能按 `fbp_defective` 读容量）。`*_disable` 四个 word 是同一个判断的可写侧（三块 die 出厂与烧写后都一致），`report` 一并自检：等值打印一句"标同一个集合"，不等打印 `CROSS-CHECK FAILS`，四个词没读全则打印未读哪几个并明确"未自检"（未自检不等于通过）；`gen` 只拒绝**由本轮造成**的不一致——一个 word 被改而其余三个没动，等于点亮一个 FB fabric 仍关着的分区——快照到手时就已经不自洽的只警告，因为没有 FF 记录能把别人留下的那个 word 改回去。
 - **存储堆严格遵守屏蔽值**：`*_disable` 只能是 `*_defective` 的超集，方向唯一。FF 记录能往活分区上再加 disable，不能把 `*_defective` 标记的分区读成活的；清掉这些分区的 disable 位换不来显存，实测还会把熔丝宏带进半完成状态——每次上电都停在 `CMD_SENSE`，窗口作废且带内没有稳定退路（本卡恰好有一份能通过该步的低一档 vBIOS，纯属运气；`docs/BURNING.md` §13）。核心侧同理：`gpc`/`tpc`/`pes` 的 defective 位不是配额。
-- **SM 侧现状（三块 die 实测）**：FF 记录能改的只有 `DISABLE & ~DEFECTIVE` 这一集合，三块 die 上它现在都是 0，也就是熔丝允许的 SM 上限已被现有记录全部放开（`GPU-38bbb4b3…` 124、`GPU-85b20be7…` 108；被 `gpc_defective`/`tpc_gpcN_defective` 挡住的部分改不动）。`GPU-b6b9f653…` 熔丝允许 124，实际可用 116：差的 8 颗是运行时寄存器（`0x820838+gpc*4` 一族）加的 disable，与熔丝无关，烧 FF 改变不了（`docs/BURNING.md` §12）。
+- **SM 侧现状（三块 die 实测）**：FF 记录能改的只有 `DISABLE & ~DEFECTIVE` 这一集合，三块 die 上它现在都是 0，也就是熔丝允许的 SM 上限已被现有记录全部放开（`GPU-38bbb4b3…` 124、`GPU-85b20be7…` 108；被 `gpc_defective`/`tpc_gpcN_defective` 挡住的部分改不动）。`GPU-b6b9f653…` 熔丝允许 124，实际可用 116：差的 8 颗是运行时寄存器（`0x820838+gpc*4` 一族）加的 disable，与熔丝无关，烧 FF 改变不了（`docs/BURNING.md` §12）。以上是"仍为 CMP 170HX、主机侧解锁程序在跑"这个前提下成立的说法：那条等式的第四项 `RECONFIG` 住在 chain1 `blk24..28`，本台架三块 die 出厂就把其中几字节烧成了 1，只是每次启动被主机侧写的 `OVR=0xff` 抵消着；换身份会撤掉那一步，这些位就从"被抵消"变成"生效"，于是 `--a100` 会按卡自己的读数派生清它们的记录（`docs/BURNING.md` §14）。
 - **目标值清掉 defective 块的 disable 位不再出计划，而是 `REFUSED`（rc=2）**，`--allow-hard-floor` 显式放行。放行后的实测后果：`STATUS_OPT_FBP` 会跟随 `OPT_DISABLE`（影子寄存器不等于硅片还在），容量仍是硬天花板，且该卡 GSP-RM 起不来（`PTOP_GFW_BOOT=0x1`、`gsp_riscv_status=0`）。同一实验的完整往返（宏停在半完成、`CMD_SENSE` 每次必停、靠恰好可用的低一档 vBIOS 才拿回窗口、烧 5 条回退）见 `docs/BURNING.md` §13。潜力一律按 `target | defective` 折算（FB 与 SM 两侧都是），所以 `--set fbp_disable=0x0` 在 10 个可用 2 个标为缺陷的卡上报 80 GiB，不再报 96 GiB。
 - **RIR 是唯一能盖住硬行的机制**：8 行 × 每行两条 16-bit 记录 = 16 槽，`rec = (abs_bit << 2) | (value << 1) | 1`，`abs_bit = 行*32 + 位`；记录把主阵列该位的**读数**替换成 value，双向都可以（把已烧成 1 的位读成 0 也行）。`rir` 命令只做纯解码。本 bench 的 8 GB SKU 卡由外部工具读出为 rows 0–6 全 `0xffffffff`、row7 `0xffff0923` ⇒ 16 槽全部耗尽（`0x0923` = 出厂在 `row18:bit8` 强制 1 的记录，与该卡 row18/row19 仅差 bit8 互为印证）。一个硬行位一条记录 ⇒ 这张卡的 64 GiB 天花板没有任何可写入口，与"我们不打算碰 RIR"是两条独立的理由。10 GB SKU 的槽位读数外部报告为全空，本 bench 未读过，故只按"可能但未证"记录。
 
@@ -166,21 +166,21 @@ FF 记录决定资源集合（可用 FBP/GPC/TPC/PES/ROP-L2、NVLink、SYS_PIPE�
 
 ## A100 身份转换（`--a100`）
 
-只需全部能力与 Gen4 时使用默认范围即可；`--a100` 不是解锁的一部分，是换身份。它在默认计划之外追加：chain2 blk37（DEVIDA）`0x416A0942`、blk38（DEVIDB，VF id）`0x41EA0982`（熔丝编码 `device_id << 1`；真 A100 80GB PCIe 的两半是 `0x20B5` / `0x20F5`，本仓库卡出厂两半同为 `0x20C2`），`MAGIC_BITS_D` 整字 `0x00200000`，以及清八个计算块速率档的两条记录（chain2 blk78 整字 + blk79 低字节，值按 die 算，见下条）。外部报告只烧 DEVIDA 并把 DEVIDB 列为可选项（仅 vGPU 需要，且在刷完 vBIOS 之后），本仓库默认带上它以贴近真卡，`--skip pcie_devidb` 即回到报告的形态；两条速率记录用 `--skip rate_select` 去掉。
+只需全部能力与 Gen4 时使用默认范围即可；`--a100` 不是解锁的一部分，是换身份。它在默认计划之外追加：chain2 blk37（DEVIDA）`0x416A0942`、blk38（DEVIDB，VF id）`0x41EA0982`（熔丝编码 `device_id << 1`；真 A100 80GB PCIe 的两半是 `0x20B5` / `0x20F5`，本仓库卡出厂两半同为 `0x20C2`），`MAGIC_BITS_D` 整字 `0x00200000`，清八个计算块速率档的两条记录（chain2 blk78 整字 + blk79 低字节，值按 die 算，见下条），以及清掉该卡 chain1 `blk24..28` 里那些 fused RECONFIG 位的记录（值与条数按本卡读数算，见 `docs/BURNING.md` §14）。外部报告只烧 DEVIDA 并把 DEVIDB 列为可选项（仅 vGPU 需要，且在刷完 vBIOS 之后），本仓库默认带上它以贴近真卡，`--skip pcie_devidb` 即回到报告的形态；两条速率记录用 `--skip rate_select` 去掉，RECONFIG 那几条用 `--skip tpc_reconfig` 去掉。
 
 - **启动门槛比较熔丝 device id 与 VBIOS device id**，因此改完熔丝必须刷对应 A100 80GB PCIe vBIOS（ROM 不需修改）；熔丝未改而直刷 A100 ROM 会被拒。
 - **计算块速率档：`--a100` 默认带上那两条记录。** 未烧的卡实测三块 die 的 `ss_ffma`/`ss_fmla16`/`ss_fmla32`/`ss_imla0..4` 读 `0x5`（1/32 档）、`ss_dp = 0x1`，而 `FEAT_READOUT_1 = 0`：那时跑满速靠的是驱动每次启动写入的易失覆盖 `feat_ovr_sm_spd_0(0x82381c)=0x88888888` / `feat_ovr_sm_spd_1(0x823820)=0x8`。那 8 个速率档在 FF 池里（chain2 `blk78` 整字 + `blk79` 低字节，2 行；定位过程与按卡记录见 [docs/BURNING.md](docs/BURNING.md) §8 末），**本卡已实烧并实测**：无覆盖冷启动八个 `ss_*` 全读 `0`，`FEAT_READOUT_1` 读 `0x00000040`，只剩 FP64 那一位（bit6）——`SS0`/`SS1` 不再需要覆盖就是满速档。换身份之后这件事从"可选"变成"必要"（原因见下条），所以 `--a100` 会带上这两条，`--skip rate_select` 去掉；不带 `--a100` 时它是 opt_in 字段，要自己写 `gen --set rate_select=0x0`。FP64 那一档不在其中：它的 undo 位在 column fuse 上，FF 记录改不到，只能继续用 `SS1` 的 dp 位覆盖。
 - **换身份会连带撤掉主机侧那套易失解锁，刷 vBIOS 不会把它换回来。** 解锁程序的 SEC2 postbl 路径按 PCI device id `0x20C2`/`0x2082` 命中才动手，下面这些都在那道门槛之后，熔成 `0x20B5` 之后全部不再施加（显存容量不在其内：两张卡实测 81920 MiB 正常）：
     - **计算块速率**：八个速率选择子（`ss_ffma`/`ss_fmla16`/`ss_fmla32`/`ss_imla0..4`）回到熔丝那一档，即 1/32。**FP64 不含在这八项之内**，它是独立的 `ss_dp`，本轮带的两条记录管不到它（undo 位在 column fuse），所以 FP64 仍需 `SS1` 的 dp 位覆盖。
-    - **每 GPC 的 `SM_RECONFIG`**：判式是 `STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR)`，驱动那一步写 `0x820a40+gpc*4 = 0xff`，把最后一项整族抵消。2026-12-01 台架只读探针实测该步生效（八个 GPC 全 `0xff`）。撤掉这一步之后 `RECONFIG` 自身还有没有内容，本仓库没测过（只读过带这一步的卡），所以这一项少几颗是未知数；那张卡当时比熔丝允许少的 8 颗（GPC0/2/6/7 各 bit0）另有来源，见 `docs/BURNING.md` §12，不能记在这一步头上。
+    - **每 GPC 的 `SM_RECONFIG`**：判式是 `STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR)`，驱动那一步写 `0x820a40+gpc*4 = 0xff`，把最后一项整族抵消。2026-12-01 台架只读探针实测该步生效（八个 GPC 全 `0xff`），所以本仓库的卡从没在"没有 OVR"的状态下读过这一项。2026-12-03 那份外部读数把这一项的位置与内容都给了：`RECONFIG` 就是 chain1 `blk24..28` 里每 GPC 一字节，那块 die 的 `OVR` 读 0 而 `STATUS` 仍禁着两颗 TPC0，位段与判据见 `docs/BURNING.md` §14。于是 `--a100` 按卡自己的读数派生清那些位的记录（那块 die 为 `0x00000681` + `0x00000701`，118 → 122 SM），`--skip tpc_reconfig` 退出；不带它们，被撤掉的这一步会在换身份那次冷启动当场扣掉四个 SM。本仓库那张 die 少的 8 颗（GPC0/2/6/7 各 bit0）不记在这一步头上，见 `docs/BURNING.md` §12。
     - **DRAM ECC**：`ECC_CTRL = 0x41` 由那一步写入，`OPT_ECC_EN` 出厂熔成 0 且该位在硬行里（FF 记录改不到），所以不跑解锁程序就没有 ECC。
-  也就是说：刷完 A100 vBIOS 之后若不跑解锁程序，拿到的是"FP32/INT 算力 1/32、FP64 仍限速、没有 ECC"的 A100，SM 还要看那块 die 的 `RECONFIG` 里有没有内容；显存容量不受影响。要保住这些，得把解锁程序的 devId 门槛放宽到 `0x20B5`（或者把能熔的先熔进 FF，八个速率选择子就是这一类，FP64 不是）。清单里除这八项外都没有 FF 入口，属于每次启动必须由主机侧做的一步。
+  也就是说：刷完 A100 vBIOS 之后若不跑解锁程序，拿到的是"FP32/INT 算力 1/32、FP64 仍限速、没有 ECC"的 A100；SM 那一项目前只有外部那块 die 的数字可引（四个，扣它的就是 chain1 `blk24..28` 里的 fused 位，`--a100` 按卡派生清它们的记录，见 `docs/BURNING.md` §14）；显存容量不受影响。要保住其余几项，得把解锁程序的 devId 门槛放宽到 `0x20B5`（或者把能熔的先熔进 FF，八个速率选择子与 per-GPC RECONFIG 就是这一类，FP64 与 ECC 不是）。清单里除这两类之外都没有 FF 入口，属于每次启动必须由主机侧做的一步。
 - **DEVIDA 与 DEVIDB 同一轮烧完。** 打开一次烧写窗口的成本远高于多写一条记录，分两轮会把该成本付两次；只烧一半会让两份 id 停在不同世代，且门槛读哪一份无文档可依。`--skip` 其中一条会触发计划警告。
 - `MAGIC_BITS_D(0x820520)=0x14680000`（CMP 出厂值）是 PCIe 能力宣告字，不代表实际速率，也不是启动门槛；清 bit25 即宣告 Gen4（默认计划已清，实测本仓库卡在整字未变时 Gen4 训练通过）。整字改写是本仓库的判断而非外部报告的步骤，`0x00200000` 无实测来源，故该计划会单独警告：不认可则 `--a100 --skip magic_d`，有真 A100 读数则 `--set magic_d=HEX`。
 - 冷启动后芯片自认 `10de:20b5`，lspci、驱动、GSP/DevInit 一律按 A100 识别。平台必须能分配 128 GB 的 64-bit prefetchable BAR1（`Above 4G Decoding` 开、`CSM` 关、`Re-Size BAR` 开、`MMIO High Size ≥ 128G`），判据是 MMIO 窗口大小。
 - 平台 POST 失败时带内无退路，只能 CH341A + SOP8 夹离线刷 SPI。
 - 顺序：平台 BIOS 设置 → `nvflash --save` 备份本卡 CMP ROM → `ffscan.sh --a100` 出计划 → `verify` → 同一窗口内烧完 → 冷启动 → 刷 A100 vBIOS → 冷启动 → 重跑 `ffscan.sh` 确认 `[Fused device id]` 为 `0x20b5`。
-- 状态：改熔丝 devid → 刷 A100 ROM → 识别为 A100 80GB PCIe 这条路线出自外部实测报告；本仓库验证的是 FF 编码与记录格式自洽（`gen --a100` 生成的正是那两条记录），未在自己的卡上走过该路线。平台侧结果一律按未验证对待。
+- 状态：改熔丝 devid → 刷 A100 ROM → 识别为 A100 80GB PCIe 这条路线出自外部实测报告；本仓库验证的是 FF 编码与记录格式自洽（`gen --a100` 生成的正是那两条 id 记录，RECONFIG 那几条则是按每卡读数算出来的——外部那对 A100 的 `0x00000681` + `0x00000701` 与那块 8GB die 的单条 `0x00000681` 都由本仓库的计算复现，不是抄来的常量），未在自己的卡上走过该路线。平台侧结果一律按未验证对待。
 
 ## FF 行读取不可用时的处置
 
@@ -238,6 +238,7 @@ FFPROBE <字段名> <寄存器物理地址> <32bit值>      # 熔丝行行名形
 - 清掉 defective FBP 的 disable 位实测：`STATUS_OPT_FBP` 跟随 `OPT_DISABLE`（读数与计划一致），但容量仍是硬天花板，且该卡 GSP-RM 停在 booter 取指（`PTOP_GFW_BOOT=0x1`、`gsp_riscv_status=0`）。所以"影子读数对上了"不是容量类计划的成功判据。
 - 同一实验的完整往返（`GPU-b6b9f653…`，`docs/BURNING.md` §13）：影子宣告 10 分区、硅片 8 分区时，`CMD_SENSE` 重锁的整条 sense/latch 走不完——`EFP_STATUS` 0→1 而 `FUSECTRL` 停在 `0`（另一次 `0xBADF510E`），宏半完成，只能彻底断电；等待上限 2 s→20 s 无区别。根因是几何过宣告，vBIOS 档位只决定这一次能不能过：本卡恰好存在显存低一档的 vBIOS 且恰好那一档能通过，换上后同一条 SENSE 走完，随即烧 5 条回退记录（行 330–334）恢复出厂几何。没有可通过的档位时，该状态下没有带内退路。**核心与存储，不要开出厂标为坏的模块。**
 - RIR：外部工具对本 bench 8 GB SKU 卡读出 rows 0–6 全 `0xffffffff`、row7 `0xffff0923`（16 槽耗尽，`0x0923` 为出厂 `row18:bit8` 强制 1 的记录，与该卡 row18/row19 仅差 bit8 相互印证）。本仓库不读也不写 RIR，只保留纯解码；槽位编号的低/高半字先后次序未定，故输出必附原始行字。
+- RECONFIG 侧：外部那两份读数的记录值由本仓库从读数复现，不是抄来的常量（那对 A100 的两条 `0x00000681` + `0x00000701`，那块 8GB die 的单条 `0x00000681`）；GPC3/GPC4/GPC5/GPC7 的位置有读数支撑，GPC0/GPC1/GPC2/GPC6 是同一 stride 的外推，判式不闭合的位一律不出行。本台架三块卡的快照早于这一族进读表，`gen` 对它们报"未读"，SM 数的兑现本仓库从未测过（`docs/BURNING.md` §14）。
 - 烧写闭环：一张卡 17 条记录（行 304–320），`CMD_PROGRAM=2` 确认（瞬时 `0xE00C0000`）、空白行读 0、CRC 自动重算（烧后仍 `0x55`）、冷启动 `BOOT0=0x170000a1`、潜力全部落地。细节与断言清单见 `docs/BURNING.md`。
 - 两卡当前状态：512 行快照齐全、计划 0 记录、`IFF_RECORD=0x01fb01e8`、`CRC=0x55`、`EFP=1`、`DIS_PROGRAM=0`、`PRIV_MASK=PLM_FUSE_WDATA=0xffffffff`、`GFW_BOOT=0x3FF`。
 - `DISABLE_GEN3_SPEED` 在 block39 的位归属（bit1 或 bit9）未定，默认两位全清；实测两位全清且 `MAGIC_BITS_D` 仅动 bit25 时 Gen4 训练通过。
@@ -251,6 +252,7 @@ ffcalc/optionmap.py    option word ↔ FF chain/bit 映射、FF/IFF 行区间
 ffcalc/ffrecord.py     FF 32-bit 记录编解码 + 链回放
 ffcalc/ffrows.py       FF 行快照完整性判定 + 外部行文件解析/合并
 ffcalc/hardrows.py     出厂硬行位段表 + 从快照穷举求解 + 按 FBP 的容量折算
+ffcalc/reconfig.py     TPC 状态等式第四项（chain1 blk24..28）的读数归因、记录派生与复核
 ffcalc/rir.py          RIR 记录编解码与槽位清点（纯计算，不碰卡）
 ffcalc/ffmacro.py      融合宏协议（CMD_READ 读行、sense/arm/program_row、IFF 预演、写窗口判据；Python 与内核 C 同源）
 ffcalc/burntool.py     断言式烧写 CLI（status / burn / swiff）

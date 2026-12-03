@@ -1,6 +1,7 @@
-from . import ffrecord, ffrows, hardrows
+from . import ffrecord, ffrows, hardrows, reconfig
 from .analyze import free_ff_rows, replay_blocks, used_ff_rows
-from .optionmap import BY_KEY, FIELDS, FF_ROW_MAX, FF_ROW_MIN, decode_field
+from .optionmap import (BY_KEY, FIELDS, FF_ROW_MAX, FF_ROW_MIN,
+                        RECONFIG_BLOCKS, decode_field)
 
 
 def simulate(dump, plan_obj):
@@ -18,7 +19,7 @@ def simulate(dump, plan_obj):
             "and old values cannot be verified -- how to fix: %s"
             % (state, len(missing), ffrows.N_FF_ROWS, ffrows.GUIDANCE))
         return {"table": [], "errors": errors, "warnings": warnings,
-                "pending": [], "ff_rows_used_after": None}
+                "pending": [], "reconfig": None, "ff_rows_used_after": None}
     base = {c: dict(b) for c, b in replay_blocks(dump).items()}
     after = {c: dict(b) for c, b in base.items()}
     used = set(used_ff_rows(dump))
@@ -51,12 +52,48 @@ def simulate(dump, plan_obj):
     for rec in plan_obj["burn"]:
         merged[rec["row"]] = int(rec["record"], 0)
 
+    # A RECONFIG record is the one kind of record in a burn file whose value is not
+    # a target somebody chose but a claim about this card's silicon, so it is
+    # re-derived here instead of trusted: inside Chain-1 blk24..28 a record may only
+    # move bits this snapshot's three readouts attribute to a fused RECONFIG TPC
+    # disable. That is the rule that keeps a record copied from another card's plan,
+    # or from this card's older snapshot, from being burnt blind -- the pool shifts,
+    # the bytes do not follow, and the row is gone either way.
+    rc = reconfig.analyze(dump, base)
+    for rec in plan_obj["burn"]:
+        errors.extend(reconfig.check_record(rc, rec["chain"], rec["block"],
+                                            int(rec["old"], 0),
+                                            int(rec["new"], 0)))
+
+    # The same SM numbers `report` and `gen` show, narrowed to what THIS plan
+    # clears: a plan that carries one of the two RECONFIG blocks has to say so, and
+    # an operator comparing `sim` with the card after the burn is looking at the
+    # boot where the driver-side override stopped, not at today's count.
+    words = dump.get("option_words") or {}
+    cleared = {}
+    for rec in plan_obj["burn"]:
+        if rec["chain"] == 1 and rec["block"] in RECONFIG_BLOCKS:
+            old, new = int(rec["old"], 0), int(rec["new"], 0)
+            cleared[rec["block"]] = ((cleared.get(rec["block"], 0)
+                                      | ((old ^ new) & ~new)) & 0xffff)
+
     def decode(blocks):
         return {f.key: decode_field(blocks, f) for f in FIELDS}
 
     cur = decode(base)
     new = decode(after)
     targets = {k: int(v, 0) for k, v in plan_obj["targets"].items()}
+
+    gpc_def = (words.get("gpc_defective") or 0) & 0xff
+    reconfig_section = reconfig.section(
+        reconfig.planned_view(rc, cleared),
+        ((words.get("gpc_disable") or 0) | gpc_def) & 0xff,
+        ((targets.get("gpc_disable", words.get("gpc_disable") or 0))
+         | gpc_def) & 0xff)
+    # What THIS plan carries, which is the narrower question than what the card
+    # justifies: a plan with only one of the two blocks in it buys half the gain.
+    reconfig_section["asked"] = sorted(
+        key for key in reconfig_section["keys"] if key in targets)
 
     table = []
     pending = []
@@ -114,4 +151,5 @@ def simulate(dump, plan_obj):
                     % (len(plan_obj["burn"]), len(free), free_after))
     return {"table": table, "errors": errors, "warnings": warnings,
             "pending": pending,
+            "reconfig": reconfig_section,
             "ff_rows_used_after": len(used) + len(plan_obj["burn"])}

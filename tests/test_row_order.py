@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 ".."))
 
-from ffcalc import burntool, ffmacro, ffrecord, ffrows, hardrows, ingest
+from ffcalc import burntool, cli, ffmacro, ffrecord, ffrows, hardrows, ingest
 from ffcalc import dump as snapshot
 from ffcalc.analyze import analyze
 from ffcalc.dump import BadSnapshot, load_dump
@@ -541,6 +541,25 @@ class TestWholeChainOnOneSnapshot(OrderAssertions):
         self.assertEqual(rc, 1, logs)
         self.assertTrue(any("REFUSED" in line for line in logs), logs)
         self.assertEqual(bar.programs, [])
+
+    def test_set_takes_numbers_the_same_way(self):
+        """`--set` is the other place a number comes back in from the console, and
+        it used to be `int(v, 0)`: the `0840` someone pasted off a dump was an
+        uncaught ValueError in front of a plan, and `0b100` was accepted as if a
+        register table had ever spelled a word that way."""
+        self.assertEqual(cli._parse_sets(["fbp_disable=0x852"]),
+                         {"fbp_disable": 0x852})
+        self.assertEqual(cli._parse_sets(["fbp_disable=0852"]),
+                         {"fbp_disable": 852})
+        for bad in ("0b100", "1_0", "0x1g", "", "0o7"):
+            with self.assertRaises(BadSnapshot) as caught:
+                cli._parse_sets(["fbp_disable=%s" % bad])
+            self.assertIn("--set fbp_disable", str(caught.exception))
+        rc, out = quiet(["gen", SAMPLE, "-o", os.devnull,
+                         "--set", "fbp_disable=0b100"])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("FAIL:", out)
+        self.assertNotIn("Traceback", out)
 
     def test_burntool_checks_the_plan_against_it_offline(self):
         """burntool walks the snapshot by row number, so what padding changed

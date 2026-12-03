@@ -7,6 +7,13 @@ CMD_READ (writes to FUSEADDR/FUSECTRL only; procedure from
 kate-land/ga100vfi, shared with ffcalc/ffmacro.py). Pass ffrows=0 at
 insmod time to skip the CMD_READ pass on a card that is not idle.
 
+Every address in the map is read, whether or not this bench has ever seen it:
+an unimplemented BAR0 offset answers 0xBADFxxxx, the ingest path stores that
+verbatim, and consumers treat it as "not read" rather than as a value -- which
+is how a family that was added to the table later (the per-GPC RECONFIG words
+at 0x820788/0x820a40/0x820838) fails closed on an old card instead of planning
+a record against a zero it never measured.
+
     python3 gen_probe_c.py > ffprobe.c
     make -C /lib/modules/$(uname -r)/build M=$PWD modules
     sudo insmod ffprobe.ko bar0=0xfa000000

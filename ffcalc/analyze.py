@@ -1,8 +1,8 @@
-from . import ffrecord, ffrows, hardrows, rir
+from . import ffrecord, ffrows, hardrows, reconfig, rir
 from .dump import int_value as _fuse_value
 from .optionmap import (BY_KEY, ENGINES, FIELDS, FF_ROW_MAX, FF_ROW_MIN,
-                        TOTAL_FBP, TOTAL_GPC, TPC_PER_GPC, SM_PER_TPC,
-                        TOTAL_SYS_PIPE, BYTES_PER_FBP, popcount)
+                        RECONFIG_KEYS, TOTAL_FBP, TOTAL_GPC, TPC_PER_GPC,
+                        SM_PER_TPC, TOTAL_SYS_PIPE, BYTES_PER_FBP, popcount)
 
 # Speed-select readout that the community register table labels the 1/32-rate
 # slot. Our unlocked cards read 0x5 in these words because the feature-override
@@ -57,7 +57,47 @@ def decode_current(blocks_by_chain):
     return {f.key: decode_field(blocks_by_chain, f) for f in FIELDS}
 
 
-def resolve_targets(dump, overrides=None, mig_keys=()):
+def _reconfig_target(field, overrides, rc, warnings):
+    """The target for one RECONFIG byte, or None to skip the field.
+
+    The value is whatever :mod:`ffcalc.reconfig` derived from this card's readout
+    unless the caller passed one, and even then only if it stays inside what the
+    readout attributes: an FF record can only clear bits, and clearing one that
+    nothing attributes is how a copied record quietly costs a row for a bit that
+    was never a RECONFIG disable.
+    """
+    if not rc["read"]:
+        return None                                     # said once, below
+    entry = rc["by_key"][field.key]
+    target = overrides.get(field.key, entry["target"])
+    over = (target | entry["ff"]) ^ entry["ff"]
+    beyond = (entry["ff"] & ~target) & ~entry["clear"] & 0xff
+    if over or beyond:
+        warnings.append(
+            "%s: the asked-for value 0x%02x is not what this card's readout "
+            "supports (%s); it holds 0x%02x and %s, so the field is skipped"
+            % (field.key, target,
+               "; ".join(x for x in (
+                   "0x%02x would have to be set from 0 and an FF record only "
+                   "clears" % over if over else "",
+                   "0x%02x is not a fused RECONFIG TPC disable on this card"
+                   % beyond if beyond else "") if x),
+               entry["ff"],
+               "nothing of it is attributed" if not entry["clear"]
+               else "0x%02x is" % entry["clear"]))
+        return None
+    if entry["reason"] and entry["noteworthy"]:
+        # Said whether or not the field is planned: the refusals need a reason, and
+        # a planned byte whose GPC is switched off needs the qualification that
+        # comes with it (the SMs behind that GPC are insurance, not a gain).
+        warnings.append(entry["reason"])
+    if not entry["planned"]:
+        return None
+    return target
+
+
+def resolve_targets(dump, overrides=None, mig_keys=(), reconfig_keys=(),
+                    rc=None):
     """Target value per field, plus the warnings and the hard-floor violations.
 
     The default for every burnable field is its own ``*_DEFECTIVE``: the floor
@@ -70,17 +110,41 @@ def resolve_targets(dump, overrides=None, mig_keys=()):
     carries, which is the difference between the default plan and ``--no-mig``.
     They default to 0 like any other burnable field, and they are held to the
     same proof as an explicit ``--set``: no ``STATUS_OPT_*`` readout, no row.
+
+    `reconfig_keys` are the RECONFIG bytes the caller's plan carries (``--a100``
+    asks for the family; ``--set tpc_reconfig_gpc3=0x0`` asks for one). Their
+    target is the one thing in here that is neither a constant nor a ``*_DEFECTIVE``
+    floor: :mod:`ffcalc.reconfig` derives it from this card's three readouts, so a
+    card whose readout does not close loses the field here with the reason as the
+    warning rather than burning somebody else's byte. A ``--set`` value is checked
+    against the same attribution instead of being trusted.
     """
     words = dump["option_words"]
     info = _info_words(dump)
     overrides = dict(overrides or {})
     for _key in mig_keys:
         overrides.setdefault(_key, 0)
+    rc = reconfig.analyze(dump) if rc is None else rc
+    reconfig_keys = set(reconfig_keys)
     targets = {}
     warnings = []
     violations = []
+    # Asked-for RECONFIG bytes: `--a100` asks for the family, `--set
+    # tpc_reconfig_gpcN=` for one of them. Without the readout the answer is one
+    # warning for the family, not eight for eight fields whose target nobody can
+    # compute, so the whole family is dropped here.
+    asked = set(key for key in RECONFIG_KEYS
+                if key in reconfig_keys or key in overrides)
+    if asked and not rc["read"]:
+        warnings.append("%s: %s" % (reconfig.label(asked), rc["reason"]))
     for f in FIELDS:
         if not f.burnable:
+            continue
+        if f.key in RECONFIG_KEYS:
+            if f.key in asked:
+                target = _reconfig_target(f, overrides, rc, warnings)
+                if target is not None:
+                    targets[f.key] = target
             continue
         if f.opt_in and f.key not in overrides:
             continue
@@ -407,8 +471,21 @@ def runtime_state(info):
     return out
 
 
-def analyze(dump, overrides=None, mig_keys=()):
-    targets, warnings, violations = resolve_targets(dump, overrides, mig_keys)
+def _low_bit(mask):
+    """Index of a mask's lowest set bit (0 for an empty mask)."""
+    return (mask & -mask).bit_length() - 1 if mask else 0
+
+
+def _high_bit(mask):
+    """Index of a mask's highest set bit (0 for an empty mask)."""
+    return mask.bit_length() - 1 if mask else 0
+
+
+def analyze(dump, overrides=None, mig_keys=(), reconfig_keys=(), rc=None):
+    blocks = replay_blocks(dump)
+    rc = reconfig.analyze(dump, blocks) if rc is None else rc
+    targets, warnings, violations = resolve_targets(dump, overrides, mig_keys,
+                                                   reconfig_keys, rc)
     words = dump["option_words"]
     info = _info_words(dump)
     media = analyze_media(dump, targets, warnings, info)
@@ -478,6 +555,7 @@ def analyze(dump, overrides=None, mig_keys=()):
     # not come back because a disable bit was cleared.
     gpc_tgt = targets.get("gpc_disable", 0)
     gpc_def = words.get("gpc_defective", 0) or 0
+    gpc_now = ((words.get("gpc_disable") or 0) | gpc_def) & 0xff
     tpc_tgts = [targets.get("tpc_gpc%d_disable" % i, 0) for i in range(TOTAL_GPC)]
     tpc_defs = [words.get("tpc_gpc%d_defective" % i, 0) or 0
                 for i in range(TOTAL_GPC)]
@@ -493,10 +571,65 @@ def analyze(dump, overrides=None, mig_keys=()):
             per_gpc.append(t * SM_PER_TPC)
             sm_count += t * SM_PER_TPC
 
+    # What the readout says that no FF record can act on, said once per snapshot
+    # rather than per GPC: content in the RECONFIG window that belongs to no GPC,
+    # SMs the TPC status words withhold without any fuse term behind them, and
+    # RECONFIG bits the register reports that this card's FF pool does not own.
+    if rc["read"]:
+        counts = rc["counts"]
+        if rc["unassigned"]:
+            warnings.append(
+                "%s in the RECONFIG window (chain1 blk24..28) and no GPC's byte "
+                "position explains it: the positions of GPC0/1/2/6 are "
+                "extrapolated from the four that read out on a real die, so this "
+                "may be a RECONFIG byte of a GPC this layout does not describe -- "
+                "a record rewrites the whole block, so ffcalc keeps those bytes "
+                "as they are"
+                % ", ".join("chain1 blk%d[%d:%d] holds 0x%04x"
+                            % (b["block"], _low_bit(b["mask"]),
+                               _high_bit(b["mask"]), b["value"])
+                            for b in rc["unassigned"]))
+        if counts["tpcs_rcfg_only"]:
+            warnings.append(
+                "%d RECONFIG bit(s) that OPT_TPC_RECONFIG (0x820788+4*gpc) reports "
+                "while this card's FF pool holds no bit there: that disable does "
+                "not come from the FF pool, so no record of ours reaches it and "
+                "none was planned (burning the block would cost a row and change "
+                "nothing)" % counts["tpcs_rcfg_only"])
+        if counts["tpcs_latch"]:
+            warnings.append(
+                "%d SM(s) of this card's TPC status come from the per-GPC word at "
+                "0x820838+4*gpc, which is neither DISABLE, DEFECTIVE nor "
+                "RECONFIG&~OVR: it is a runtime term with no FF lever behind it, so "
+                "those SMs stay out of reach of any plan here -- and after an "
+                "identity change they are the first suspects when SM_OPT is still "
+                "short" % (counts["tpcs_latch"] * SM_PER_TPC))
+        if counts["tpcs_unknown"]:
+            warnings.append(
+                "%d TPC(s) the status words disable that none of the four terms "
+                "explains (0x820c38+4*gpc minus DISABLE, DEFECTIVE, RECONFIG&~OVR "
+                "and 0x820838+4*gpc): the equation does not close on this card, so "
+                "no RECONFIG clear is promised here"
+                % counts["tpcs_unknown"])
+
     nvlink = targets.get("nvlink_disable")
     pcie_clear = all(targets.get(k) == 0 for k in (
         "disable_gen3_speed_bit1", "disable_gen3_speed_bit9",
         "pcie_magic_gen4_dis", "pcie_boot_gen23_dis", "pcie_boot_gen3_dis"))
+
+    # The fourth term of the TPC status equation, as this snapshot reads it. The
+    # two SM numbers of the section are the point of it: ``sm_count`` above is
+    # what the DISABLE/DEFECTIVE words allow, which on a card whose RECONFIG bytes
+    # bite is not what it runs with -- and after an identity change it is what it
+    # will *not* run with until those bytes are cleared (docs/BURNING.md 14).
+    gpc_after = ((targets.get("gpc_disable", words.get("gpc_disable") or 0))
+                 | gpc_def) & 0xff
+    reconfig_section = reconfig.section(rc, gpc_now, gpc_after)
+    # Which of the bytes this snapshot justifies the caller's plan actually
+    # carries: `report` shows the whole readout, and a record line that no plan of
+    # this card's would burn has to read as a possibility, not as a promise.
+    reconfig_section["asked"] = sorted(key for key in reconfig_section["keys"]
+                                       if key in targets)
 
     return {
         "sku": dump["sku"],
@@ -505,7 +638,7 @@ def analyze(dump, overrides=None, mig_keys=()):
         "ff_rows_state": ffrows.coverage(dump)[0],
         "ff_rows_used": len(used_ff_rows(dump)),
         "ff_rows_free": len(free_ff_rows(dump)),
-        "current": decode_current(replay_blocks(dump)),
+        "current": decode_current(blocks),
         "words": words,
         "targets": targets,
         "usable_fbp": usable_fbp,
@@ -519,6 +652,12 @@ def analyze(dump, overrides=None, mig_keys=()):
         "fb_words": fb_words,
         "sm_count": sm_count,
         "sm_per_gpc": per_gpc,
+        # The RECONFIG term: what the four TPC-status terms say per GPC, the two
+        # SM numbers they imply (today's and with the planned clears burnt), and
+        # the per-block record values this card's own readout produced. The
+        # `sm_count` above cannot show this gap, because it is computed from
+        # DISABLE/DEFECTIVE alone.
+        "reconfig": reconfig_section,
         "nvlink_ok": (nvlink == 0) if nvlink is not None else None,
         "pcie_gen4_ok": pcie_clear,
         "media": media,

@@ -26,6 +26,47 @@ TOTAL_NVDEC = 5
 TOTAL_NVJPG = 1
 TOTAL_OFA = 1
 
+# ---- the Chain-1 bytes that carry the fused RECONFIG term -----------------
+# Hardware builds each GPC's TPC status as
+#     STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR),
+# and the RECONFIG term is a *fused* byte: one byte per GPC, laid out as a
+# contiguous run whose third byte is Chain-1 block 26's low byte. That anchor is
+# not folklore, it is what four dies say: the two converted A100s of the 2026-12
+# external reading carry block26=0x0001/block28=0x0001 while their RECONFIG
+# registers name GPC3 and GPC7, the Allspark-shaped card carries block26=0x0101
+# while its registers name GPC3 and GPC4, and this bench's own pre-burn snapshot
+# of GPU-b6b9f653 shows STATUS-(DISABLE|DEFECTIVE) = GPC3+GPC5 bit0 exactly where
+# its block26 low byte and block27 low byte are set. So GPC0 sits in block 24's
+# high byte and the run ends with GPC7 in block 28's low byte; block 24's low
+# byte and block 28's high byte belong to no GPC. GPC3/GPC4/GPC5/GPC7 are the
+# positions that read that way on a real die, GPC0/GPC1/GPC2/GPC6 are the same
+# stride extrapolated -- see ffcalc/reconfig.py, which refuses any bit the card's
+# own three readouts do not agree on, so an extrapolated position cannot quietly
+# damage anything: where the position is wrong the bit does not appear in that
+# GPC's status word, it is judged `contradicted` and no row is planned at all, and
+# where both fused sources agree while the GPC *name* is wrong the record still
+# clears the byte the card really applies and only the label in the report is
+# wrong. Either way a block's other content survives.
+RECONFIG_BYTE0 = 24 * 16 + 8
+
+
+def reconfig_bit(gpc):
+    """Chain-1 bit index of GPC `gpc`'s RECONFIG byte (bit index of its bit0)."""
+    return RECONFIG_BYTE0 + 8 * gpc
+
+
+def reconfig_byte(gpc):
+    """(block, shift) of GPC `gpc`'s RECONFIG byte inside Chain 1."""
+    bit = reconfig_bit(gpc)
+    return bit // 16, bit % 16
+
+
+#: Chain-1 blocks that hold a RECONFIG byte (24..28).
+RECONFIG_BLOCKS = tuple(sorted(set(reconfig_bit(g) // 16 for g in range(8))))
+#: The two bytes of that window that belong to no GPC: (block, byte mask).
+RECONFIG_UNASSIGNED = ((RECONFIG_BLOCKS[0], 0x00ff), (RECONFIG_BLOCKS[-1],
+                                                      0xff00))
+
 
 @dataclass(frozen=True)
 class OptionField:
@@ -58,6 +99,31 @@ def _tpc_fields():
     return out
 
 
+def _reconfig_fields():
+    """The per-GPC RECONFIG byte: the fourth term of the TPC status equation.
+
+    One 8-bit field per GPC rather than one field per block, because the pair of
+    GPCs a die carries moves (3+4 on the Allspark-shaped card, 3+7 on the two
+    converted A100s of the external reading, 3+5 on this bench's own die), and a
+    per-GPC field is what lets the record value be *computed* from the card's own
+    readout instead of copied: the two GPCs of one die can land in one block or in
+    two, and the row cost follows from that (docs/BURNING.md section 14).
+    """
+    out = []
+    for i in range(8):
+        out.append(OptionField(
+            "tpc_reconfig_gpc%d" % i,
+            "NV_FUSE_OPT_TPC_RECONFIG_GPC%d" % i,
+            1, reconfig_bit(i), 8, "floorsweep", "",
+            "fused RECONFIG byte of GPC%d (Chain-1 blk%d); a runtime TPC disable, "
+            "so clearing it only pays once SM_RECONFIG_OVR (0x820a40+%d*4) stops "
+            "being written to 0xff -- which is what --a100 does to the host-side "
+            "unlocker; target is computed per card by ffcalc/reconfig.py, never a "
+            "constant" % (i, reconfig_bit(i) // 16, i),
+            opt_in=True))
+    return out
+
+
 FIELDS = [
     OptionField("fbio_disable", "NV_FUSE_OPT_FBIO_DISABLE",
                 1, 83, 24, "floorsweep", "fbio_defective"),
@@ -65,7 +131,7 @@ FIELDS = [
                 1, 107, 24, "floorsweep", "fbpa_defective"),
     OptionField("gpc_disable", "NV_FUSE_OPT_GPC_DISABLE",
                 1, 131, 8, "floorsweep", "gpc_defective"),
-] + _tpc_fields() + [
+] + _tpc_fields() + _reconfig_fields() + [
     OptionField("pes_disable", "NV_FUSE_OPT_PES_DISABLE",
                 1, 251, 24, "floorsweep", "pes_defective"),
     OptionField("fbp_disable", "NV_FUSE_OPT_FBP_DISABLE",
@@ -218,6 +284,33 @@ ENGINE_KEYS = ("nvdec_disable", "nvjpg_ofa_disable_bit146",
                "nvjpg_ofa_disable_bit371")
 ENGINE_PAIR_KEYS = ("nvjpg_ofa_disable_bit146", "nvjpg_ofa_disable_bit371")
 
+#: The eight per-GPC RECONFIG bytes (Chain-1 blk24..28), i.e. the whole family.
+#: No constant target: what each byte becomes is computed per card from that
+#: card's own three readouts (Chain-1 replay, 0x820788 family, 0x820c38 family) by
+#: ffcalc/reconfig.py, which is why these keys have no entry in A100_TARGETS.
+RECONFIG_KEYS = tuple("tpc_reconfig_gpc%d" % g for g in range(8))
+#: The address of the volatile half of the same term: the driver writes these to
+#: 0xff to cancel RECONFIG for one boot (`report` reads them back).
+RECONFIG_OVR_KEYS = tuple("tpc_reconfig_ovr_gpc%d" % g for g in range(8))
+#: A fourth runtime TPC-disable term, read at 0x820838+4n on all three dies of
+#: this bench (docs/BURNING.md section 12). Meaning unconfirmed, no FF lever; it
+#: is read so the RECONFIG section can name it instead of leaving a gap.
+RECONFIG_LATCH_KEYS = tuple("tpc_latch_gpc%d" % g for g in range(8))
+
+#: `--skip`/`--only`/`--set` accept a family name for a group of fields that only
+#: move together: `--skip tpc_reconfig` is eight keys, and `--set
+#: tpc_reconfig=0x0` is the way to ask for the RECONFIG clear on a card that is
+#: already fused as an A100 (where `--a100` is not what you are running).
+KEY_GROUPS = {"tpc_reconfig": RECONFIG_KEYS}
+
+
+def expand_keys(tokens):
+    """--only/--skip/--set tokens with any family name replaced by its members."""
+    out = []
+    for token in tokens or ():
+        out.extend(KEY_GROUPS.get(token, (token,)))
+    return tuple(out)
+
 # How to describe each engine in the report: (label, OPT word, STATUS_OPT word,
 # as-built unit count, mask of the disable bits inside those words, the FF
 # field(s) that gate it). Both word names are keys into ``dump["info"]``. NVJPG
@@ -252,8 +345,17 @@ A100_MAGIC_D = 0x00200000
 A100_TARGETS = {"pcie_devida": A100_DEVID, "pcie_devidb": A100_DEVID_B,
                 "magic_d": A100_MAGIC_D, "rate_select": 0}
 
-#: Every field `--a100` asks for unless `--skip` names it.
-A100_KEYS = DEVID_KEYS + ("magic_d", "rate_select")
+# RECONFIG rides with the identity change for the same reason `rate_select` does:
+# the host-side unlocker writes the per-GPC SM_RECONFIG_OVR (0x820a40+gpc*4) that
+# cancels the fused RECONFIG bytes, and it does that only while the PCI id reads
+# 0x20C2/0x2082. From the first cold boot as 0x20B5 the write stops, the bytes
+# start biting, and the card comes up four SM short of its own fuse ceiling -- on
+# every die whose Chain-1 bytes this repo has read, that is exactly 2 TPCs = 4 SMs
+# (external reading of 2026-12-03: 118 live against 122 allowed on two converted
+# A100s whose blk26/blk28 say GPC3+GPC7). The target is per card, so these keys are
+# in A100_KEYS but not in A100_TARGETS; ffcalc/reconfig.py computes each byte's
+# new value and refuses the whole family when the card's readout does not close.
+A100_KEYS = DEVID_KEYS + ("magic_d", "rate_select") + RECONFIG_KEYS
 
 BY_KEY = {f.key: f for f in FIELDS}
 

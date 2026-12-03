@@ -32,6 +32,14 @@
 # engine bits are chain 1, the identity words are chain 2, and the plan emits
 # chain 1 first, so a burn that stops halfway leaves a booting CMP 170HX with its
 # engines unlocked rather than an A100-fused card waiting for its vBIOS flash.
+# The readout table carries the per-GPC RECONFIG family since 2026-12-03:
+# 0x820788+gpc*4 (the fused fourth term of the TPC status equation, which is
+# chain1 blk24..28), 0x820a40+gpc*4 (the override the host-side unlocker writes to
+# 0xff every boot) and 0x820838+gpc*4 (the runtime term this bench's burnt die
+# loses eight SMs to). A snapshot taken before that date has no reading for those
+# words, and `gen --a100` then says so and plans no record for them rather than
+# assuming 0 -- re-running this script is what makes the per-card record derivable
+# (docs/BURNING.md section 14).
 set -e
 cd "$(dirname "$0")/.."
 A100=${A100:-0}

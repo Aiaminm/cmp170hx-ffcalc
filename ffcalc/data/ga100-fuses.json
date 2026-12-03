@@ -1,5 +1,5 @@
 {
-  "note": "GA100 BAR0 fuse readout map, vendored from community research (kate-land/ga100vfi gpu0-capture data + GA100 public headers). Addresses only; no code dependency. `info` holds read-only state words; the STATUS_OPT_* ones are what prove a media engine is physically present, because hardware computes STATUS_OPT_* = OPT_DISABLE | OPT_DEFECTIVE (so STATUS == OPT means zero defects) and there is no *_DEFECTIVE register for NVDEC/NVJPG/OFA. dsov_status (0x820084) is the word ffmacro checks as DSOV_STATUS when deciding whether the card is inside a burn window; community floorsweep reports name the same word FUSE_DIS_SW_OVR. Together with en_sw_override (0x820040) they say whether the CTRL_OPT_* software-override route is alive at all: on datacenter GA100 it is not (0 / DSOV asserted outside the window), so the FF pool is the only lever for a floorsweep bit. The rest of `info` is the runtime half of the picture: the feature-override island (0x00823800-0x0082382c), the fused speed-select words (ss_*), the framebuffer geometry and ECC words, and the fuse-macro health/privilege words. Every address in this file has been read on two CMP 170HX cards; unmapped BAR0 comes back as 0xBADFxxxx, so a word is only listed when it returned a real value.",
+  "note": "GA100 BAR0 fuse readout map, vendored from community research (kate-land/ga100vfi gpu0-capture data + GA100 public headers). Addresses only; no code dependency. `info` holds read-only state words; the STATUS_OPT_* ones are what prove a media engine is physically present, because hardware computes STATUS_OPT_* = OPT_DISABLE | OPT_DEFECTIVE (so STATUS == OPT means zero defects) and there is no *_DEFECTIVE register for NVDEC/NVJPG/OFA. dsov_status (0x820084) is the word ffmacro checks as DSOV_STATUS when deciding whether the card is inside a burn window; community floorsweep reports name the same word FUSE_DIS_SW_OVR. Together with en_sw_override (0x820040) they say whether the CTRL_OPT_* software-override route is alive at all: on datacenter GA100 it is not (0 / DSOV asserted outside the window), so the FF pool is the only lever for a floorsweep bit. The rest of `info` is the runtime half of the picture: the feature-override island (0x00823800-0x0082382c), the fused speed-select words (ss_*), the framebuffer geometry and ECC words, and the fuse-macro health/privilege words. Every address in this file has been read on two CMP 170HX cards except the tpc_reconfig_gpc* family below; unmapped BAR0 comes back as 0xBADFxxxx, so a word is only listed when it returned a real value. Three families were added for the RECONFIG term of the TPC status equation (STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~OVR), see ffcalc/reconfig.py and docs/BURNING.md section 14) and each carries its own evidence level: tpc_reconfig_ovr_gpc* (0x820a40..0x820a5c) and tpc_latch_gpc* (0x820838..0x820854) are read on this bench (docs/BURNING.md section 12: the override array read 0xff on all eight GPCs of the die probed under the host-side unlocker, the latch family reads 0 on two dies and [1,0,1,0,0,0,1,1] on the third); tpc_reconfig_gpc* (0x820788+4n for n=0..5) is the community table, and on the external cards of the 2026-12-03 reading it did return per-GPC values that match those dies' Chain-1 bytes and their status words. GPC6/GPC7 are the mirrored pair (their addresses, 0x820b94 for GPC6 and 0x820b90 for GPC7, come from that same community table; the inversion itself is what this bench measures for the `defective` family at 0x820b80/0x820b84). tpc_latch_gpc* is listed as what it is: a per-GPC runtime TPC-disable term that is neither DISABLE nor DEFECTIVE nor RECONFIG&~OVR, meaning unconfirmed, no FF lever. An unmapped or not-yet-seen word is still refused, not read as 0: reads of unimplemented BAR0 come back 0xBADFxxxx and ffcalc/reconfig.py treats that as 'not read here'.",
   "fields": {
     "fbio_disable": { "fused": "0x0082036c", "status": "0x00820c14" },
     "fbpa_disable": { "fused": "0x00820368", "status": "0x00820c18" },
@@ -103,6 +103,33 @@
     "opt_pcie_lane_disable": "0x00820394",
     "opt_pcie_lane_defective": "0x008205e4",
     "hbm_pll_plm": "0x009a3c7c",
-    "hbm_pll_coeff": "0x0098bc98"
+    "hbm_pll_coeff": "0x0098bc98",
+
+    "tpc_reconfig_gpc0": "0x00820788",
+    "tpc_reconfig_gpc1": "0x0082078c",
+    "tpc_reconfig_gpc2": "0x00820790",
+    "tpc_reconfig_gpc3": "0x00820794",
+    "tpc_reconfig_gpc4": "0x00820798",
+    "tpc_reconfig_gpc5": "0x0082079c",
+    "tpc_reconfig_gpc6": "0x00820b94",
+    "tpc_reconfig_gpc7": "0x00820b90",
+
+    "tpc_reconfig_ovr_gpc0": "0x00820a40",
+    "tpc_reconfig_ovr_gpc1": "0x00820a44",
+    "tpc_reconfig_ovr_gpc2": "0x00820a48",
+    "tpc_reconfig_ovr_gpc3": "0x00820a4c",
+    "tpc_reconfig_ovr_gpc4": "0x00820a50",
+    "tpc_reconfig_ovr_gpc5": "0x00820a54",
+    "tpc_reconfig_ovr_gpc6": "0x00820a58",
+    "tpc_reconfig_ovr_gpc7": "0x00820a5c",
+
+    "tpc_latch_gpc0": "0x00820838",
+    "tpc_latch_gpc1": "0x0082083c",
+    "tpc_latch_gpc2": "0x00820840",
+    "tpc_latch_gpc3": "0x00820844",
+    "tpc_latch_gpc4": "0x00820848",
+    "tpc_latch_gpc5": "0x0082084c",
+    "tpc_latch_gpc6": "0x00820850",
+    "tpc_latch_gpc7": "0x00820854"
   }
 }

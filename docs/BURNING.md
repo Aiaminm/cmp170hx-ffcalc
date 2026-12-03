@@ -21,7 +21,7 @@
 - 禁止写入清单：行 0 与行 1。外部报告称对这两行写全 1 会使融合控制器永久锁死；该后果不去验证，规则按禁止执行，代码层同样拒绝。
 - 熔丝只能 0→1。同一链内后写的记录覆盖先写的记录，因此新记录必须追加在该卡最后一条已烧行之后。
 - 硬行的"每行都有等值副本"不完全成立：实测三块 die 都有同样的 21 行两份不等值（18、48–80 偶数、84、86、94），而 `CRC_STATUS` 仍为 `0x55`，说明这些字不跨副本比对。`hardrows.factory_words()` 取偶数行副本（本仓库 8 GB 卡的 row18/row19 仅差 bit8，正是该卡出厂 RIR 记录 `0x0923` 补的那个位）；`hardrows.copy_mismatches()` 把它作为快照事实报出，`defmap` 打印。求解出的字段都不落在这 21 行内。
-- 快照 `cards/*.json` 的行号键落盘为 3 位补零十进制（`"000"`–`"511"`）。落盘的 `json.dumps(..., sort_keys=True)` 按字典序排字符串键，不补零就会把 2 排在 199 之后、11 排在 100 之后，逐行核对快照的人读到的是与卡无关的顺序；补零后字典序就是行号序。读取端兼容不补零十进制、`0x` 十六进制键（存量快照不必重采），下次 `mergeff` 就地改写成新形状；裸数字一律按十进制，故 `010` 是第 10 行而非八进制 8。`burntool burn/swiff --rows` 用同一语法，照抄快照里的键即可。
+- 快照 `cards/*.json` 的行号键落盘为 3 位补零十进制（`"000"`–`"511"`）。落盘的 `json.dumps(..., sort_keys=True)` 按字典序排字符串键，不补零就会把 2 排在 199 之后、11 排在 100 之后，逐行核对快照的人读到的是与卡无关的顺序；补零后字典序就是行号序。读取端兼容不补零十进制、`0x` 十六进制键（存量快照不必重采），下次 `mergeff` 就地改写成新形状；裸数字一律按十进制，故 `010` 是第 10 行而非八进制 8。`burntool burn/swiff --rows` 与 `gen`/`report` 的 `--set k=值` 用同一语法，照抄快照里的键与值即可；`--set fbp_disable=0840` 因此是十进制 840 而不是 `0x840`，`--set fbp_disable=0b100` 会被 `FAIL` 拦下（旧版在那里是 `int(v, 0)`：前者抛 traceback，后者被当成合法值）。
 
 ## 2. FF 记录格式
 
@@ -184,7 +184,7 @@ chain1 的三个 floorsweep 位段——`blk8[15:11]`（5 × NVDEC）、`blk9[2]
 - **`--a100` 带上了速率档，但只带上速率档。** 身份与能力宣告本身不碰 `ss_*`；未烧的卡实测三块 die 的 `ss_ffma`/`ss_fmla16`/`ss_fmla32`/`ss_imla0..4` 全读 `0x5`（1/32 档）、`ss_dp = 0x1`，而 `FEAT_READOUT_1 = 0`，也就是说满速来自 `feat_ovr_sm_spd_0(0x82381c)=0x88888888` / `feat_ovr_sm_spd_1(0x823820)=0x8` 这两个每启动写入的字（本卡那两条记录已烧，烧后无覆盖冷启动八个 `ss_*` 读 0，见 §8 末）。由于换身份会让那两个字不再被写入（下条），`--a100` 的计划默认带上 §8 末那两条记录，把这一项从"依赖主机侧"变成"熔丝已定"；`--skip rate_select` 回到不带的形态，计划会警告。FP64 那一档仍在 column fuse 上，两条记录都管不到它。
 - **改身份会连带撤掉主机侧那套易失解锁，刷 vBIOS 不补回来。** 解锁程序的 SEC2 postbl 路径按 `pGpu->idInfo.PCIDeviceID >> 16` 是否为 `0x20C2`/`0x2082` 决定要不要动手，PLM、SS0/SS1、CFG1/LMR、每 GPC 的 `SM_RECONFIG(0x820a40+gpc*4)`、ECC 使能都在这道门槛之后。熔成 `0x20B5` 之后整套不再施加。逐项后果（显存容量不在其内：两张卡实测 81920 MiB 正常，CFG1/LMR 那一步撤掉不影响容量）：
     - 计算块速率：`ss_ffma`/`ss_fmla16`/`ss_fmla32`/`ss_imla0..4` 这八个选择子回到熔丝那一档，即 1/32。**FP64 不含在这八项之内**：它有自己的 `ss_dp`，undo 位在 column fuse（§8 末），本轮带的两条记录管不到。撤掉覆盖之后 FP64 与这八项同时受限，但出路不同：这八项可以烧 FF 永久解决，FP64 只能继续用 `SS1` 的 dp 位。
-    - 每 GPC 的 `SM_RECONFIG`：判式是 `STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR)`，驱动写 `0x820a40+gpc*4 = 0xff` 把最后一项整族抵消掉。2026-12-01 台架只读探针实测这一步生效（八个 GPC 全 `0xff`）。撤掉这一步之后最后一项是否还有内容，本仓库没有测过（只读过带这一步的卡），所以"少几颗"在这里是未知数；那张卡当时比熔丝允许少的那 8 颗（GPC0/2/6/7 各 bit0）另有来源，见 §12，不要记在这一步头上。
+    - 每 GPC 的 `SM_RECONFIG`：判式是 `STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR)`，驱动写 `0x820a40+gpc*4 = 0xff` 把最后一项整族抵消掉。2026-12-01 台架只读探针实测这一步生效（八个 GPC 全 `0xff`），所以"撤掉这一步之后最后一项还有没有内容"本仓库测不了——只读过带这一步的卡。2026-12-03 那份外部读数把这一项落地了：那块 die 的 `RECONFIG` 就是 chain1 `blk24..28` 里的每 GPC 一字节，它的 `0x820a40+gpc*4` 读 0 而 `STATUS` 仍禁着两颗 TPC0，位就是这么认出来的（§14）。`--a100` 因此按卡自己的读数派生这些块的新记录（该 die 为 `0x00000681` + `0x00000701`，118 → 122 SM）：不带这几条，被撤掉的这一步会在换身份那次冷启动当场扣掉四个 SM。本仓库那张 die 当时比熔丝允许少的那 8 颗（GPC0/2/6/7 各 bit0）不记在这一步头上，见 §12。
     - DRAM ECC：`ECC_CTRL = 0x41`（master + sideband）由该步写入，`OPT_ECC_EN` 出厂为 0 且该位在硬行里（FF 记录改不到），所以不跑解锁程序就没有 ECC，容量不受影响（侧带 ECC 不占主存）。
   清单里只有那八个速率选择子有 FF 入口（FP64 没有，见上），其余各项都属于"每次启动必须由主机侧做"的一步：要么把解锁程序的 devId 门槛放宽到 `0x20B5`，要么接受一枚 FP32/INT 算力 1/32、FP64 仍限速、没有 ECC 的 A100（`RECONFIG` 那一项在没有这一步时到底扣几颗，本仓库没有测过）。
 - **外部报告还有一条前置条件**：只改 DEVID 不够，A100 VBIOS 在 SS0/SS1 未落地时拒绝跑计算（40GB 那版最严格，操作者报告连 IDA/IDB 互换都起不来）。也就是说"刷完 A100 ROM 身份正常、算力没解锁"是这条路径的预期失败模式，不是烧写事故。
@@ -193,7 +193,7 @@ chain1 的三个 floorsweep 位段——`blk8[15:11]`（5 × NVDEC）、`blk9[2]
 
 ## 11. 采集探针的操作规则
 
-`scripts/ffscan.sh` 从 `ffcalc/data/ga100-fuses.json` 生成 `ffprobe.ko`：`ioremap(bar0, PROBE_MAPLEN)` → `readl` 全表（106 词，不含 RIR 宏：切读 RIR 要写 `FUSEDEBUG` bit1，words 通道就不再是零写入）→ 可选 `CMD_READ` 512 行 → `pr_info` → 自卸载（`return -EAGAIN`）。规则：
+`scripts/ffscan.sh` 从 `ffcalc/data/ga100-fuses.json` 生成 `ffprobe.ko`：`ioremap(bar0, PROBE_MAPLEN)` → `readl` 全表（130 词，不含 RIR 宏：切读 RIR 要写 `FUSEDEBUG` bit1，words 通道就不再是零写入）→ 可选 `CMD_READ` 512 行 → `pr_info` → 自卸载（`return -EAGAIN`）。规则：
 
 - **只在卡空闲时加载。** `ffscan.sh` 检测到计算进程时拒绝 `insmod`（rc=3）；`FFROWS=1` 时主机侧解锁程序的 keeper 进程也视为占用。`FORCE=1` 是显式承担后果的覆盖开关，不是常规参数。
 - **映射长度由寄存器表自动推导**（当前 `0x9a5000`，覆盖到 `0x9a3c7c` 的 FB/HBM 侧寄存器）。表项超出 `ioremap` 范围时 `readl` 不产生干净错误：本仓库在该状态下遇到过 `insmod` 被内核终止、整机需要重启。两层防护：生成器在表项超出 BAR0 时拒绝生成；模块内做运行时边界检查，越界表项打印 `SKIPPED` 而不读取。
@@ -207,7 +207,7 @@ chain1 的三个 floorsweep 位段——`blk8[15:11]`（5 × NVDEC）、`blk9[2]
 - 一次完整烧写闭环：17 条记录，行 304–320，`fbp 0x852→0x840`、`fbpa/fbio/rop_l2 0xc0330c→0xc03000`、`gpc→0x20`、`tpc4→0x40`、`tpc7→0x20`、`pes→0x38000`、`nvlink/sys_pipe→0`、Gen4 位清零（block39 的两个 `DISABLE_GEN3_SPEED` 位 + `MAGIC_BITS_D` bit25）。冷启动后 `PMC_BOOT_0 = 0x170000a1`、`CRC_STATUS = 0x55`、FF 区除新 17 行外零改动、defective 全部不变。
 - 两卡当前状态：512 行快照齐全，`plans/*.burn.json` 为 0 记录（潜力已全部落地）；`GPU-38bbb4b3…` 124 SM / `fc497d01b8255867`，`GPU-85b20be7…` 108 SM / `3ab5093e8f9f78b5`（该卡 `gpc_disable = gpc_defective = 0x20`，即一个 GPC 由硅片缺陷限制）。
 - 每 GPC 的 TPC 状态有两个寄存器，含义不同，不要当成同一个字：map 里的 `fused` 是 `OPT_TPC_GPCi_DISABLE(0x820760+gpc*4)`，对应外部那条等式右边的 `DISABLE`；map 里的 `status` 是 `0x820c38+gpc*4`，对应那条等式的**左边**——外部写作 `STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR)`。所以 `status` 与 `fused` 不相等不是"熔丝层自相矛盾"，而是有一个运行时项在给该 GPC 增加 disable；往 `DISABLE` 补烧记录改不动它。（`0x820760` 这个地址与本仓库 map 逐字相同，这一条两边对得上。）
-- SM 一侧的结论（潜力表 + 上面两个寄存器 + `defective` 段，四份快照）：FF 记录能影响的只有 `DISABLE & ~DEFECTIVE`；三块 die 上这个集合现在都是 0，也就是熔丝允许的 SM 上限已经被现有记录全部放开——`GPU-38bbb4b3…` 上限 124、实际 124（少的两块 TPC 由 `*_DEFECTIVE` 限制，位置见 `defmap`）、`GPU-85b20be7…` 上限 108、实际 108（GPC5 由 `gpc_defective` 标记）、`GPU-b6b9f653…` 上限 124、实际 116（那 8 颗见下面两条，与熔丝无关）。**这三块 die 的 SM 侧已经没有可改的熔丝位。** chain1 `blk26..28` 那三条 `0x0001`/`0x0100`（行 287/288、294/295、291/292）读数在 dump 里，字段表在 chain1 bit 380 以上没有任何条目（`sys_pipe_disable` 止于 379），外部线索也只有 `row 317 0x00000681 C1/O26 GPC3+GPC4 RECONFIG -> 0（SM 104 -> 108）` 这一条他家 die 的按卡值：位段、宽度、极性、GPC 映射都未知，"那三条就是 per-GPC RECONFIG"目前只是外部注的四个字，不是本仓库的结论。且在这块已实测的 die 上 RECONFIG 已被 `OVR=0xff` 整族抵消，清 `blk26` 不会产生效果——外部那次 104 -> 108 是他家 die 的状态，不能当我们的判据。
+- SM 一侧的结论（潜力表 + 上面两个寄存器 + `defective` 段，四份快照）：FF 记录能影响的只有 `DISABLE & ~DEFECTIVE`；三块 die 上这个集合现在都是 0，也就是熔丝允许的 SM 上限已经被现有记录全部放开——`GPU-38bbb4b3…` 上限 124、实际 124（少的两块 TPC 由 `*_DEFECTIVE` 限制，位置见 `defmap`）、`GPU-85b20be7…` 上限 108、实际 108（GPC5 由 `gpc_defective` 标记）、`GPU-b6b9f653…` 上限 124、实际 116（那 8 颗见下面两条，与熔丝无关）。**在保持 CMP 身份的前提下（解锁程序每启动把 `0x820a40+gpc*4` 写成 `0xff`），这三块 die 的 SM 侧没有可改的熔丝位**；换身份那条路线上这句话要重说一遍。chain1 `blk26..28` 那三条 `0x0001`/`0x0100`（行 287/288、294/295、291/292）现在有名字了：它们就是那条等式里的 `RECONFIG`，位段、宽度、极性与 GPC 映射见 §14。本仓库这三份快照是那族寄存器进读表之前采的，缺 `0x820788+gpc*4` 的读数，所以 `report`/`gen` 对它们一律报"未读"而不出行——重采之后才知道这几条该不该烧。至于"清 `blk26` 不会有任何效果"，那句当时写在这里的话只对了一半：在解锁程序把整族 `OVR` 写成 `0xff` 的这次启动里确实测不到效果（`RECONFIG & ~OVR = 0`），但那些位不是死位——`--a100` 撤掉那一步之后，`STATUS` 里多出来的 disable 就是它，这正是这几条记录进 `--a100` 默认范围的理由（§14）。外部那次 104 -> 108 仍是他家 die 的状态，本仓库没在自己的卡上测过兑现。
 - 熔丝之外还有一处差异，但它不属于烧写范围：`GPU-b6b9f653…` 2026-12-01 实际可用 116 SM，比它自己的熔丝上限（124）少 8 颗；这 8 颗的位置就是 `STATUS & ~(DISABLE | DEFECTIVE)` = GPC0/GPC2/GPC6/GPC7 各 bit0。台架那次纯只读探针（两个寄存器窗口，各一次 insmod，零写入）把外部等式的四项逐个排除：`RECONFIG_OVR(0x820a40+gpc*4)` 八个 GPC 全 `0xff`（驱动那步生效，RECONFIG 已抵消）、`EN_SW_OVERRIDE(0x820040)=0`（`CTRL_OPT` 未武装）、`IFF_RECORD(0x820050)=0x01fb01e8` 且 `IFF_SW_FUSING(0x820088)=0`（无活着的 IFF 记录）、`DISABLE` 与 `DEFECTIVE` 都读 0。剩下唯一的来源是 **`0x820838+gpc*4` 这一族**，读值 `[1,0,1,0,0,0,1,1]`，与那 8 个位逐位相同，八个 GPC 全都满足 `STATUS = DISABLE | DEFECTIVE | 这一族`；另两块 die 这一族全 0、`STATUS` 与 `DISABLE | DEFECTIVE` 逐位相等，所以它不是硅片本身的限制。同次读数：`FUSEDEBUG=0`、`CRC_STATUS=0x55`、`DSOV=1`、`PRIV_MASK=0xffffffff`。
 - 这 8 个位的位置怎么算出来的（只用两份快照：`tpc_gpcN_disable` 就是 `STATUS`，`tpc_gpcN_disable__fused` 就是 `DISABLE`，后者只在两者不等时才存在于快照里）：`STATUS & ~DISABLE` 即这些位，每个 GPC 最多 1 位，位置固定在 bit0。烧前那份快照是 GPC3、GPC5（这两块 GPC 的 `DISABLE` 出厂就是 0，`STATUS` 各多 1 位）；烧后那份是 GPC0/2/6/7（这四个 GPC 的 `DISABLE` bit0 正是本轮记录清零的），GPC3/GPC5 这次两个寄存器都读 0。两次位置集合不同 ⇒ 这些位不来自熔丝；而且它们总出现在刚被清零的那颗 TPC0 上，说明是在熔丝放开之后由运行时补上的 disable。同一块 die 的另一次佐证：`0x820838+gpc*4` 每个 GPC 只读 0 或 1，与这些位逐位相同，实现位置紧邻 OVR 阵列（同次读数里 `0x820a00..0x820a3c` 全是 `0xbadf5040`）。
 - **关于 `0x820838` 这一族，到此为止，不再做实验。** 可能的解释保留、不作结论：本轮启动里的旧锁存（GSP-RM 那份熔丝缓存是候选），或者 RIR 替换读落在这一项（这块 die 的 RIR 出厂已写满，15 槽读 `0xffff`，enable 位为 1）。要区分二者，要么整机断电（台架另有两张卡在跑任务），要么写一个含义未确认的寄存器。而结论不依赖这个区分：`0x820838` 是运行时寄存器，FF 记录无法改变它，**所以这 8 颗 SM 不能靠烧熔丝拿回来**；要拿回来，只能在主机侧每次启动做一步（与 ECC、FP64 速率同一类），属于解锁驱动的范围。将来要写进驱动补丁时，再用因果实验（给它写 0，看 `STATUS` 是否跟着清零）确认含义。
@@ -255,7 +255,34 @@ chain1 的三个 floorsweep 位段——`blk8[15:11]`（5 × NVDEC）、`blk9[2]
 
 **定位结论**：问题位置已经清楚——`CMD_SENSE` 重锁后的几何，即按 `disable | defective` 折算的可用集合大于硅片集合。它可以预判，因而不是可修复：判据在烧前就能算出来，所以规则是别开，不是开了再想办法。
 
-## 14. 速查
+## 14. 计划包含 per-GPC 的 fused RECONFIG（`--a100` 默认在内，`--skip tpc_reconfig` 退出）
+
+外部那条等式的第四项现在有位段。硬件算每个 GPC 的 TPC 状态用的是
+
+```
+STATUS_OPT_TPC_GPCn = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR)
+```
+
+| 那一项 | 在哪读 | 快照里的键 | FF 入口 |
+|---|---|---|---|
+| `DISABLE` | `0x820760+gpc*4` | `tpc_gpcN_disable`（与 `STATUS` 不等时另存 `...__fused`） | 有，默认计划已清 |
+| `DEFECTIVE` | `..._DEFECTIVE` | `tpc_gpcN_defective` | 无（硬行） |
+| `CTRL_OPT` | `0x8208xx`，只在 `EN_SW_OVERRIDE=1` 时活着 | 不读 | 无 |
+| `RECONFIG` | `0x820788+gpc*4`（GPC0..5）；GPC6/GPC7 用镜像地址 `0x820b94`/`0x820b90`，与 `defective` 族在 `0x820b80`/`0x820b84` 的实测翻转同构，地址本身出自同一份社区表，本仓库未独立验证） | `tpc_reconfig_gpcN` | **有，就是本节** |
+| `RECONFIG_OVR` | `0x820a40+gpc*4` | `tpc_reconfig_ovr_gpcN` | 无（每启动由主机侧写） |
+| 未命名的运行时项 | `0x820838+gpc*4` | `tpc_latch_gpcN` | 无，见 §12 |
+
+`RECONFIG` 的熔丝位置是 chain1 每 GPC 一字节，起点 chain1 bit `392 + 8*gpc`：`blk24` 高半字 = GPC0、`blk25` 低 = GPC1、`blk25` 高 = GPC2、`blk26` 低 = GPC3、`blk26` 高 = GPC4、`blk27` 低 = GPC5、`blk27` 高 = GPC6、`blk28` 低 = GPC7。`blk24` 低半字与 `blk28` 高半字不属于任何 GPC：读到非 0 时 `report` 点名警告，记录只清已归因的位，残字节原样写回。位为 1 即禁用该 GPC 那一颗 TPC，清一位拿回 2 颗 SM。
+
+- **证据按 GPC 分级**，`report` 每行末尾的 `evidence:` 就是级别名。GPC3/GPC4/GPC7 出自 2026-12-03 那份外部读数里的两份独立卡（`blk26=0x0001`+`blk28=0x0001` 与 `blk26=0x0101`，两次都由该卡自己的四项读数闭环）；GPC5 另有一条本仓库线索（`GPU-b6b9f653…` 烧前快照的 `STATUS-(DISABLE|DEFECTIVE)` 恰在 GPC3 与 GPC5 各多一位，而那份快照的 `blk26` 低半字与 `blk27` 低半字正是 `0x01`）；GPC0/GPC1/GPC2/GPC6 是同一 stride 的外推，没有读数支持。外推的位置若错，该位就不在该卡 `STATUS` 里，判为 `contradicted`，连一行都不出；若两项 fused 读数一致而 GPC 名字错了，记录清的仍是本卡真正生效的那一字节，错的只是报告里的 GPC 标号。两种情形都不会连带改到该块的其它内容。
+- **记录值是算出来的，不是抄来的**：新值 = 现值 & ~本卡可归因的位。外部那块 `blk26=0x0101` 的 die 上这等价于整块清零（`0x00000681`），只因那块 die 的 `blk26` 除 GPC3/GPC4 两位之外没有内容；换成一块 `blk26=0x0103` 的卡，答案就是 `0x00020681`（残字节 bit1 留在块里）。抄来的记录在 `sim` 里 FAIL：它清的位落在本卡归因之外，等于花掉一行却说不出理由。
+- **哪些位出行、哪些只记账**（`reconfig.py` 分类，逐 GPC 打印）：`confirmed`（该卡 `STATUS` 认这一位）出行并计入 SM 收益；`masked`（本启动 `OVR` 读 `0xff`，主机侧正在抵消它）出行，不计入本次启动的收益，写明买的是换身份之后那一份；`off_gpc`（该 GPC 被 `gpc_disable` 关着，`STATUS` 对整块 GPC 全是 1，无从判别）同 `masked`；`contradicted`（`STATUS` 不认）、`not_pool`（`0x820788` 有而 chain1 没有——那份 RECONFIG 不来自 FF 池，烧块改不动它）、`dead_tpc`（`gpc_defective` 标着的 GPC 在硬行上，没有 FF 记录能开一个死 GPC）都不出行；归 `0x820838` 那一族的位（`latch_bits`，§12）等式照样闭合，只是那几颗 SM 没有 FF 入口，报告点名说明。
+- **拒绝是整族一起的**：`0x820788` 族没读（本节之前采的快照）或读到 `0xBADFxxxx`（BAR0 未实现处的读数，不是值）→ 一族一句警告、不出行；`EN_SW_OVERRIDE=1` → `CTRL_OPT` 活着且内容读不到，`STATUS` 无法归因，等冷启动重采（`burntool swiff` 留下的正是这个状态）；八个 GPC 状态字缺任何一个 → 同样无法归因。
+- **行代价按 die 的字节位置**：同一块里的两个位共用一条记录，落在两块就是两条。外部那块 `blk26=0x0101` 的 die 是一条记录 1 行；那对 GPC3+GPC7 的卡是两条 2 行（`0x00000681` + `0x00000701`）。`blk24..28` 里没有别的已映射字段，所以别的烧写带不走这几位、行数不会被摊薄——只有字节本来就是 0 的 GPC 不出行。`gen` 按本卡本轮实际带的记录打印这个数字，不做"外部说 1 行就 1 行"的记账，也不会在 `--only`/`--skip` 只带家族一部分时引用一条本计划里根本没有的记录。
+- **为什么在 `--a100` 里**：§10 说换身份会撤掉主机侧那步 `OVR=0xff`，于是第四项从"被抵消"变成"生效"，被它扣着的 SM 只能靠熔丝拿回来——这与那两条速率记录进来的理由完全相同。`--skip tpc_reconfig` 是明知故犯的出口，计划会警告一句。chain1 的这几条排在 chain2 的身份记录之前：断链留下的状态是"仍是 CMP 170HX、TPC0 已放开"，而不是"自称 A100、主机侧已不再抵消 RECONFIG"，后者少几颗 SM 却说不清是哪几条没落地。
+- **校验**：`report` 的 `[RECONFIG]` 段打等式、逐 GPC 的四项读数、派生记录、该卡 SM 现状与去掉这一项之后的数；`sim` 重放之后按本卡读数重算每条 `blk24..28` 记录，两种情况 FAIL——清了未归因的位（抄来的记录），或记录改完之后什么都没拿到（行花在零上）。烧后冷启动应看到 `tpc_reconfig_gpcN` 读 0；`STATUS` 里那一位在不在取决于本启动的 `OVR`，SM 数的兑现要等不再有 `OVR=0xff` 的那次启动，也就是 vBIOS 刷完、解锁程序按新 devId 决定动不动手之后。本台架三块卡都还带着解锁程序，所以这一项的兑现本仓库从未测过。
+
+## 15. 速查
 
 | 症状 | 原因 | 处置 |
 |---|---|---|
@@ -269,6 +296,8 @@ chain1 的三个 floorsweep 位段——`blk8[15:11]`（5 × NVDEC）、`blk9[2]
 | `CMD_SENSE` 不返回 IDLE：`FUSECTRL` 由 IDLE 变 `0`，或 `0xBADF510E`，同时 `EFP_STATUS` 由 0 变 1 | FF 内容宣告的几何包含 defective 堆，宏的 sense/latch 在该步走不完；vBIOS 档位只决定这一次恰好能不能过（§13） | 彻底断电；带内没有稳定退路——本卡靠恰好可用的低一档 vBIOS 才恢复窗口，没有可通过的档位时只剩离线刷 SPI。该状态下不得重试 `CMD_PROGRAM`，也不要把纯读判据 OPEN 当成窗口可用 |
 | `report` 报 `CROSS-CHECK FAILS` | 快照的四个 `*_defective` 折算后互不相等，或四个 `*_disable` 折算后互不相等（三块实测 die 两组都等值，且都是每个 FBP 两位的编码；`samples/blog_card_example.json` 的 `rop_l2` 带半对，就是不等的例子）；四个 disable 词没读全时改为打印"未自检"，未自检不等于通过 | 容量按 `fbp_defective` 读；disable 组不等说明这张卡正处在实验中途或快照混了两张卡的读数，此时 `gen` 只拒绝由本轮烧写新造成的不一致 |
 | 默认计划里没有 NVJPG/OFA 位 | 快照缺 `OPT_*`/`STATUS_OPT_*` 对，或给了 `--no-mig` | 用当前采集表重跑 `ffscan.sh`；`--set` 不能绕过缺字，`--mig` 只解决 `--no-mig` |
+| 计划说 RECONFIG 那一族"未读"（`tpc_reconfig_gpc0..7` never read） | 快照早于这一族进读表（2026-12-03 之前采的），或该次读取落到 BAR0 未实现处（`0xBADFxxxx`） | 重跑 `scripts/ffscan.sh` 再出计划；确定这一轮不烧这几行就 `--a100 --skip tpc_reconfig`，见 §14 |
+| 换完身份 SM 比熔丝上限少几颗，`report` 的 `[RECONFIG]` 段点名一位 `STATUS` 里的 disable 没有归属 | chain1 `blk24..28` 的 fused RECONFIG 位不再被 `SM_RECONFIG_OVR` 抵消（§14），或那几位属于 `0x820838` 那一族（§12，无 FF 入口） | `report` 读派生记录与 SM 现状/after 两个数，`gen --a100` 按卡带上这几条 |
 | 烧完某个 `STATUS_OPT_*` 仍非 0 | 该单元物理缺陷 | 非烧写失败，不得补烧 |
 | 开/关 MIG 后显存显示 8192 MiB、slice 缩成 `1g.1gb` | 驱动内 FLR 恢复出厂几何 | 重启，让解锁程序先恢复几何 |
 | 烧完 devid 后卡不 POST | 熔丝为 A100、SPI 内为 CMP ROM | 刷 A100 80GB PCIe vBIOS；已挂死则 CH341A 离线刷 SPI |

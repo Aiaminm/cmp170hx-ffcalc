@@ -4,11 +4,11 @@ import sys
 
 from . import ffrows, hardrows, ingest, rir
 from .analyze import OVR_FIELDS, SS_THROTTLED, analyze
-from .dump import (BadSnapshot, atomic_write_json, load_dump, load_plan,
-                   update_rows)
+from .dump import (BadSnapshot, atomic_write_json, int_value, load_dump,
+                   load_plan, update_rows)
 from .generate import plan
 from .optionmap import (BY_KEY, DEVID_KEYS, ENGINE_KEYS, FF_ROW_MAX,
-                        FF_ROW_MIN, TOTAL_SYS_PIPE)
+                        FF_ROW_MIN, TOTAL_SYS_PIPE, expand_keys)
 from .simulate import simulate
 
 
@@ -55,11 +55,26 @@ def _parse_sets(pairs):
         if "=" not in p:
             raise SystemExit("--set expects key=hex, got %r" % p)
         k, v = p.split("=", 1)
-        if k not in BY_KEY:
-            raise SystemExit("unknown option key %r; known: %s"
-                             % (k, ",".join(sorted(BY_KEY))))
-        out[k] = int(v, 0)
+        # A family name stands for its members: `--set tpc_reconfig=0x0` is the way
+        # to ask for the RECONFIG clear on a card that is fused as an A100 already
+        # (where --a100 is not what you are running), and each member is still
+        # checked against the card's own readout before a row is planned.
+        for key in expand_keys([k]):
+            if key not in BY_KEY:
+                raise SystemExit("unknown option key %r; known: %s"
+                                 % (k, ",".join(sorted(BY_KEY))))
+            # Same grammar as the snapshot's own numbers (ffcalc/dump.py): `0x`
+            # is hex, a bare number is decimal and zero padding is allowed, so
+            # `--set fbp_disable=0840` is 840 and not octal. int(v, 0) refused
+            # "0840" with a traceback and accepted "0b100", neither of which is
+            # a way to write an option word.
+            out[key] = int_value(v, "--set %s" % k)
     return out
+
+
+def _key_list(spec):
+    """A --only/--skip argument, with any family name replaced by its members."""
+    return expand_keys(spec.split(",")) if spec else []
 
 
 def _print_analysis(rep):
@@ -123,6 +138,7 @@ def _print_analysis(rep):
         print("  gpc_disable target=0x%x" % rep["targets"].get("gpc_disable", 0))
         print("  SM per GPC: %s" % ",".join(map(str, rep["sm_per_gpc"])))
         print("  potential SMs: %d" % rep["sm_count"])
+    _print_reconfig(rep)
     print("\n[Other unlocks]")
     nv = rep["nvlink_ok"]
     print("  NVLink: %s%s" % (
@@ -135,6 +151,64 @@ def _print_analysis(rep):
     _print_devid(rep)
     for msg in rep["warnings"]:
         print("  WARN: %s" % msg)
+
+
+def _print_reconfig(rep):
+    """The fourth term of the TPC status equation, per GPC, with what reaches it.
+
+    This section exists because `potential SMs` above is computed from
+    DISABLE/DEFECTIVE and cannot see the term at all: on a card whose RECONFIG
+    bytes bite, the honest answer is two numbers, what it runs with and what the
+    fuses allow. The record values are this card's own -- three readouts have to
+    agree on a bit before it is planned, which is why the same command on two dies
+    prints different hex (docs/BURNING.md section 14).
+    """
+    rc = rep.get("reconfig")
+    if not rc:
+        return
+    print("\n[RECONFIG (the fused TPC disables of chain1 blk24..28)]")
+    if not rc["read"]:
+        print("  not checked: %s" % rc["reason"])
+        return
+    counts = rc["counts"]
+    print("  STATUS_OPT_TPC = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~OVR)"
+          ": %d TPC(s) of this card's status are a fused RECONFIG disable, %d of "
+          "them behind an FF row (%d SMs)"
+          % (counts["tpcs_clearable"] + counts["tpcs_rcfg_only"],
+             counts["tpcs_clearable"], counts["sm_clearable"]))
+    if rc["sm_now"] is not None:
+        print("  this card's TPC status words give %s SMs today, %s with the "
+              "RECONFIG term gone: the +%s is this term, and the rest of the gap to "
+              "the %s ceiling is other disable bits, see [SM potential]"
+              % (rc["sm_now"], rc["sm_after"], rc["sm_gain"],
+                 rep.get("sm_count")))
+    if any(e["ovr_read"] and e["ovr"] == 0xff for e in rc["gpc"]):
+        print("  SM_RECONFIG_OVR reads 0xff: the host-side unlocker cancels the "
+              "whole family this boot, so today's SM count is not what this card "
+              "boots with once its id says A100 and the write stops")
+    for e in rc["gpc"]:
+        if not e["noteworthy"]:
+            continue
+        print("  gpc%-2d chain1 blk%d[%d:%d]  FF 0x%02x  RECONFIG 0x%02x  OVR %s  "
+              "STATUS 0x%02x  %s"
+              % (e["gpc"], e["block"], e["shift"] + 7, e["shift"], e["ff"],
+                 e["rcfg"], "-" if not e["ovr_read"] else "0x%02x" % e["ovr"],
+                 e["status"],
+                 ("-> clears %s (%d SMs, evidence: %s)"
+                  % (e["bit_names"], e["sm_clear"], e["evidence"])
+                  if e["planned"] else
+                  ("kept: " + e["reason"].split(": ", 1)[-1]
+                   if e["reason"] else "nothing to clear"))))
+    asked = rc.get("asked") or []
+    for plan in rc["blocks"]:
+        print("  record: chain1 blk%d %s -> %s = %s (GPC%s)%s%s"
+              % (plan["block"], "0x%04x" % plan["old"], "0x%04x" % plan["new"],
+                 plan["record"], "/".join(str(g) for g in plan["gpc"]),
+                 ("; keeps 0x%04x nothing attributes" % plan["residual"])
+                 if plan["residual"] else "",
+                 "" if all(key in asked for key in plan["keys"])
+                 else " [not in this plan: --a100 or --set tpc_reconfig=0x0 asks "
+                      "for it]"))
 
 
 def _print_runtime(rep):
@@ -652,8 +726,11 @@ def _dispatch(argv=None):
     p.add_argument("dump")
     p.add_argument("-o", "--out", required=True)
     p.add_argument("--set", action="append", metavar="KEY=HEX")
-    p.add_argument("--only", help="comma-separated keys to consider")
-    p.add_argument("--skip", help="comma-separated keys to ignore")
+    p.add_argument("--only", help="comma-separated keys to consider (a family "
+                                  "name counts as its members: `tpc_reconfig` is "
+                                  "the eight chain1 RECONFIG bytes)")
+    p.add_argument("--skip", help="comma-separated keys to ignore (family names "
+                                  "accepted, as in --only)")
     p.add_argument("--ffrows", metavar="FILE",
                    help="FF rows file to merge before planning "
                         "(see ffcalc mergeff)")
@@ -673,7 +750,15 @@ def _dispatch(argv=None):
                         "selects (chain2 blk78/79), because the host-side rate "
                         "override is gated on the old id and stops applying to "
                         "a card fused as an A100 -- --skip rate_select leaves "
-                        "them fused (docs/BURNING.md sec 8)")
+                        "them fused (docs/BURNING.md sec 8). It also carries the "
+                        "Chain-1 records that clear this card's own fused RECONFIG "
+                        "TPC disables (chain1 blk24..28, values computed from the "
+                        "card's readout), for the same reason: the host-side write "
+                        "that cancels those bytes is gated on the old id too. "
+                        "--skip tpc_reconfig leaves them fused, which costs the "
+                        "SMs this card's own status words attribute to those "
+                        "bytes; `report`'s [RECONFIG] section names that number "
+                        "per card (docs/BURNING.md sec 14)")
     p.add_argument("--allow-hard-floor", action="store_true",
                    help="with --set: let a target clear a bit that *_DEFECTIVE "
                         "sets. Default is to refuse, because that state is not "
@@ -792,8 +877,8 @@ def _dispatch(argv=None):
         dump = load_dump(args.dump)
         if args.ffrows:
             _apply_ffrows_option(dump, args.ffrows)
-        only = args.only.split(",") if args.only else None
-        skip = args.skip.split(",") if args.skip else []
+        only = _key_list(args.only) or None
+        skip = _key_list(args.skip)
         try:
             obj = plan(dump, only=only, skip=skip,
                        overrides=_parse_sets(args.set), a100=args.a100,
@@ -828,6 +913,8 @@ def _dispatch(argv=None):
                   % (hard["ceiling_gib"], len(hard["dead"]["list"]),
                      hard["located"], hard["ff_headroom_gib"]))
         _print_media({"media": a["media"]})   # same shape as `report`
+        _print_reconfig({"reconfig": a.get("reconfig"),
+                         "sm_count": a["sm_count"]})
         for msg in obj["warnings"]:
             print("WARN: %s" % msg)
         return 0
@@ -845,6 +932,16 @@ def _dispatch(argv=None):
             print("%-24s c%d b%-6s %-10s %-10s %s"
                   % (row["key"], row["chain"], row["bit"],
                      row["before"], row["after"], st))
+        # Said here because this is the verb someone checks the plan with: the
+        # RECONFIG rows do not move any of the numbers in the table above, they
+        # move the SM count of the boot where the driver stops cancelling them.
+        rc = res.get("reconfig")
+        if rc and rc.get("blocks"):
+            print("RECONFIG: this card's status words give %s SMs today and %s with "
+                  "this plan's %d RECONFIG record(s) cleared; the count moves at "
+                  "the boot where SM_RECONFIG_OVR stops being written, not at the "
+                  "one where these rows are burnt"
+                  % (rc["sm_now"], rc["sm_after"], len(rc["blocks"])))
         for msg in res["warnings"]:
             print("WARN: %s" % msg)
         if res["pending"]:
@@ -879,7 +976,7 @@ def _dispatch(argv=None):
             if not args.no_gen:
                 try:
                     obj = plan(dump, a100=args.a100, mig=args.mig,
-                               skip=args.skip.split(",") if args.skip else [])
+                               skip=_key_list(args.skip))
                 except ffrows.FFRowsNotRead:
                     no_ffrows.append(dpath)
                 else:
