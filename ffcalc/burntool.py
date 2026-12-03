@@ -28,9 +28,19 @@ import sys
 
 from . import ffmacro
 from .capture import open_bar0, rd as _rd, wr as _wr
-from .dump import BadSnapshot, load_dump, load_plan
+from .dump import BadSnapshot, load_dump, load_plan, row_index
 from .optionmap import DEVID_KEYS
 from .simulate import simulate
+
+
+def wanted_rows(text):
+    """`--rows 315,010` -> {315, 10}, read with the grammar a snapshot's row
+    keys use (see ffcalc/dump.py) rather than ``int(text, 0)``. The row number
+    typed here is one the operator just read out of the snapshot, and that file
+    writes it as ``"010"``; base 0 refuses a leading zero, and a traceback in
+    front of somebody holding a live card is not an answer.
+    """
+    return {row_index(part, "--rows") for part in text.split(",")}
 
 
 def _load_pair(plan_path, dump_path, log):
@@ -105,7 +115,11 @@ def cmd_burn(rd, wr, plan_path, dump_path, rows=None, log=print,
         return 2
     wanted = None
     if rows:
-        wanted = {int(r, 0) for r in rows.split(",")}
+        try:
+            wanted = wanted_rows(rows)
+        except BadSnapshot as exc:
+            log("REFUSED: %s" % exc)
+            return 1
         unknown = wanted - {rec["row"] for rec in plan["burn"]}
         if unknown:
             log("REFUSED: rows %s not in plan" % sorted(unknown))
@@ -208,7 +222,11 @@ def cmd_swiff(rd, wr, plan_path, dump_path=None, rows=None, log=print,
         return 1
     recs = list(plan.get("burn") or ())
     if rows:
-        wanted = {int(r, 0) for r in rows.split(",")}
+        try:
+            wanted = wanted_rows(rows)
+        except BadSnapshot as exc:
+            log("REFUSED: %s" % exc)
+            return 1
         recs = [r for r in recs if r["row"] in wanted]
     if not recs:
         log("REFUSED: plan has no records to apply")
@@ -254,7 +272,9 @@ def main(argv=None):
     bp.add_argument("plan")
     bp.add_argument("--dump", required=True)
     bp.add_argument("--bdf")
-    bp.add_argument("--rows", help="subset, e.g. '315' for a first test row")
+    bp.add_argument("--rows", help="subset, e.g. '315' for a first test row "
+                                   "(row numbers as the snapshot writes them: "
+                                   "a leading zero is decimal)")
     bp.add_argument("--force", action="store_true",
                     help="skip live-snapshot re-match (NOT recommended)")
     bp.add_argument("--yes", action="store_true")

@@ -10,10 +10,12 @@ be wrong, and appended records could land on occupied rows. In that state
 the tool refuses to produce or verify a burn plan instead of assuming
 every existing record is zero (burning over a burnt row is irreversible).
 
-What a row looks like on disk (int or ``"0x%08x"`` string, key decimal or
-``0x``) is the snapshot codec's business: see ffcalc/dump.py, which is the
-single place that reads and writes those files, checks every value and
-refuses anything that cannot be a physical row.
+What a row looks like on disk -- value as an int or a ``"0x%08x"`` string, key
+as decimal (zero-padded, as this tool writes it, or not) or ``0x`` hex -- is
+the snapshot codec's business: see ffcalc/dump.py, the single place that reads
+and writes those files, checks every value and refuses anything that cannot be
+a physical row. A rows file takes the same grammar, so a row list copied out of
+a snapshot -- keys and all -- reads back unchanged.
 """
 import io
 import re
@@ -91,6 +93,8 @@ def parse_rows(text):
         222 0x0fe805c1
         0xde 0xfe805c1        (row in hex)
         FFROW 222 266331329   (plain decimal)
+        010 0x00000000        (leading zeros are decimal: a key copied straight
+                               out of a snapshot is a row number, not octal)
         [ 1569.145419] FFROW 222 0x0fe805c1   (dmesg prefix tolerated)
     Every unburnt row must be listed as 0; rows outside the FF region are
     kept too (0-511) so the file is a faithful physical snapshot. Values go

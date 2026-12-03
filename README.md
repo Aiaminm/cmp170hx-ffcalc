@@ -94,7 +94,7 @@ GPU-38bbb4b3-…-0cce33417b95              0000:05:00.0  80->80 GiB    124 fc497
 |---|---|
 | `uuid` / `fingerprint` / `bdf` | 卡的身份（槽位号会变，UUID 不变） |
 | `sku` | `8gb` / `10gb`，决定每个 FBP 的折算容量 |
-| `ff_rows` | 全部 512 行快照（0–221 出厂 OTP、222–487 FF、488–507 IFF）；未烧行值为 0。计划的存在性与正确性完全依赖该字段覆盖完整。值支持 `"0x0fe805c1"` 与 `267006913` 两种写法，读取统一经 `ffcalc/dump.py` 归一化；新写入统一为 `0x%08x` |
+| `ff_rows` | 全部 512 行快照（0–221 出厂 OTP、222–487 FF、488–507 IFF）；未烧行值为 0。计划的存在性与正确性完全依赖该字段覆盖完整。行号键落盘为 3 位补零十进制 `"000"`–`"511"`（落盘 JSON 按字典序排键，补零后字典序即行号序，逐行核对时顺序不误导；老的不补零键与 `0x` 键照常可读，同一行两种拼法值不同则拒绝，下次 `mergeff` 就地补零）；值支持 `"0x0fe805c1"` 与 `267006913` 两种写法（裸数字含前导零一律按十进制），读取统一经 `ffcalc/dump.py` 归一化；新写入统一为 `0x%08x` |
 | `option_words` | 当前有效值（`status` 优先于 `fused`，含 `*_defective` 底线）；`xxx__fused` 表示二者不一致 |
 | `info` | 只读状态字：熔丝宏（`crc_status`、`efp_status`、`dis_program`、`dsov_status`、`fuse_debugctrl`、`fuse_debugctrl_plm`、`priv_mask`、`plm_fuse_wdata`、`wdata_wr_secure`、`iff_record`、`en_sw_override`）、feature-override 岛（`feat_ovr_*`、`feat_readout_1`）、融合速率档（`ss_*`）、ECC（`opt_ecc_en`、`ecc_ctrl`）、显存几何（`fbpa_cfg1`、`mmu_lmr`、`cstatus_ramamount`）、板级（`gfw_boot`、`opt_pcie_lane_*`、`hbm_pll_*`）、媒体引擎 `OPT_*`/`STATUS_OPT_*` 对 |
 | `read_only` | 本次采集是否零写入（执行过 `CMD_READ` 则为 false） |
@@ -187,9 +187,9 @@ FF 记录决定资源集合（可用 FBP/GPC/TPC/PES/ROP-L2、NVLink、SYS_PIPE�
 `ff_rows` 缺失或覆盖不全即视为未读，工具一律拒绝出计划。此时：
 
 - 卡不空闲：`FFROWS=0 sudo bash scripts/ffscan.sh` 先只采 words，卡空闲后单跑 `python3 -m ffcalc.capture --read-ff-rows -o cards/<uuid>.json`；
-- 外部读出 512 行后存为行文件（每行 `<行号> <值>`，十进制或 `0x`，未烧行必须写 0，允许 `#` 注释与 dmesg 前缀），再 `python -m ffcalc mergeff cards/<uuid>.json ffrows.txt` 合并并重跑 `scan`（或 `gen --ffrows ffrows.txt`）。
+- 外部读出 512 行后存为行文件（每行 `<行号> <值>`，十进制或 `0x`，行号可带前导零——直接抄快照的键即可，未烧行必须写 0，允许 `#` 注释与 dmesg 前缀），再 `python -m ffcalc mergeff cards/<uuid>.json ffrows.txt` 合并并重跑 `scan`（或 `gen --ffrows ffrows.txt`）。
 
-`mergeff` 合并前校验快照已有每一行（行号 0–511、值为 32 位、同一行不得有两个值），任一不合格即 `FAIL:` 退出且不写入任何字节。保存为原子操作：同目录临时文件 → 回读校验 → 重命名。外部行文件与快照同行不同值时以现场读取值为准并打印被覆盖的行。
+`mergeff` 合并前校验快照已有每一行（行号 0–511、值为 32 位、同一行不得有两个值），任一不合格即 `FAIL:` 退出且不写入任何字节。保存为原子操作：同目录临时文件 → 回读校验 → 重命名。写回的 `ff_rows` 行号键统一补零为 3 位（`"000"`–`"511"`），落盘顺序即行号顺序；老快照的不补零键无需重采，下一次 `mergeff` 就地改写。外部行文件与快照同行不同值时以现场读取值为准并打印被覆盖的行。
 
 ## 退出码与消息
 

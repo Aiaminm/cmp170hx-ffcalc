@@ -12,6 +12,15 @@ programming it:
   capture snapshot (``"0x%08x" % "0x00000000"``, found on a real card
   2026-11-24) and what lets an invalid row be written back into the file and
   fail later during ``gen``, far away from the cause.
+* Row keys go out as fixed-width decimal, ``"000"`` to ``"511"``. Saves are
+  serialized with ``sort_keys=True`` (one canonical shape, which is what lets
+  the read-back check below compare the file against the object it wrote), and
+  that sorts string keys lexically: with unpadded keys a full snapshot listed
+  row 2 after row 199 and row 11 after row 109, so somebody checking a plan
+  against the file read the rows in an order the card is not in. Fixed width
+  makes the lexical order the numeric order. Readers still accept the unpadded
+  keys released ffcalc wrote until now, and a ``0x`` key, so every snapshot
+  already sitting in ``cards/`` loads.
 * Anything that cannot be a physical fuse row -- key outside 0-511, value
   outside 32 bits, ``null``/``true``/float, the same row twice with two
   different values -- is refused as :class:`BadSnapshot`, naming the
@@ -20,13 +29,18 @@ programming it:
   re-parse it, and only then rename over the original. An interrupted write
   can never leave the one file a plan depends on half-written.
 
-Bare numbers without a ``0x`` prefix are decimal (same convention as
-ffrows.parse_rows); hex must be written ``0x...``.
+Bare numbers without a ``0x`` prefix are decimal, leading zeros included --
+a leading zero is what a fixed-width row key is -- and hex must be written
+``0x...`` (same convention as ffrows.parse_rows). ``int(text, 0)`` is
+deliberately not used to read these: it refuses ``"010"`` outright, which is
+a key this module writes, and it would take ``0b101`` or ``0o777``, which are
+not bases this format has.
 """
 import io
 import json
 import os
 import operator
+import re
 
 from .optionmap import PHYS_ROW_MAX, PHYS_ROW_MIN
 
@@ -54,6 +68,24 @@ def _hex(v):
     return "0x%x" % v
 
 
+# The grammar every number in a snapshot file follows: bare digits are decimal,
+# leading zeros allowed, and a 0x prefix is hex. Two bases, named by the text
+# itself -- see the module docstring for why int(text, 0) is not used.
+DECIMAL = re.compile(r"[0-9]+\Z")
+HEX_DIGITS = re.compile(r"0[xX][0-9a-fA-F]+\Z")
+
+
+def _number(text):
+    """'267006913' -> 267006913, '0xfe8' -> 4072, '010' -> 10 (a zero-padded
+    row key); None when the text is not a number in that grammar."""
+    text = text.strip()
+    if DECIMAL.match(text):
+        return int(text, 10)
+    if HEX_DIGITS.match(text):
+        return int(text, 16)
+    return None
+
+
 def int_value(v, what="value"):
     """A 32-bit fuse value from any legal on-disk form -> int. Strict.
 
@@ -67,9 +99,8 @@ def int_value(v, what="value"):
     if isinstance(v, int):
         out = v
     elif isinstance(v, str):
-        try:
-            out = int(v.strip(), 0)
-        except ValueError:
+        out = _number(v)
+        if out is None:
             raise BadSnapshot("%s: %r is not a number; write hex as '0x...' "
                               "(a bare number is decimal)" % (what, v))
     else:
@@ -81,14 +112,19 @@ def int_value(v, what="value"):
 
 
 def row_index(k, context="card dump"):
-    """A physical row number from any legal on-disk form -> int, 0-511."""
+    """A physical row number from any legal on-disk form -> int, 0-511.
+
+    Written by this module as zero-padded decimal (:func:`row_key`); the
+    unpadded decimal and ``0x`` keys that older snapshots and hand edits carry
+    are read the same way, so a file is never rejected for the shape of a key
+    that names a row this card has.
+    """
     if isinstance(k, bool):
         raise BadSnapshot("%s: fuse row key %r is not a number"
                           % (context, k))
     if isinstance(k, str):
-        try:
-            out = int(k.strip(), 0)
-        except ValueError:
+        out = _number(k)
+        if out is None:
             raise BadSnapshot("%s: fuse row key %r is not a number"
                               % (context, k))
     else:
@@ -108,8 +144,9 @@ def normalize_rows(raw, context="card dump"):
     refused rather than guessed at.
 
     The same physical row listed twice with different values (e.g. a
-    hand-merged file carrying both ``"222"`` and ``"0xde"``) is refused
-    rather than silently collapsed to whichever entry came last.
+    hand-merged file carrying both ``"222"`` and ``"0xde"``, or a snapshot half
+    rewritten into the padded key form and holding both ``"010"`` and ``"10"``)
+    is refused rather than silently collapsed to whichever entry came last.
     """
     out = {}
     for k, v in (raw or {}).items():
@@ -123,9 +160,25 @@ def normalize_rows(raw, context="card dump"):
     return out
 
 
+# Row keys are padded to the width of the highest row the array has, which is
+# what makes sorting those keys as strings the same thing as sorting rows by
+# number for every key this module accepts (row_index refuses anything above
+# PHYS_ROW_MAX). Derived from the bound rather than spelled 3 so the two cannot
+# disagree if the array is ever described by a wider one.
+ROW_KEY_WIDTH = len(str(PHYS_ROW_MAX))
+
+
+def row_key(row):
+    """A row number -> the key it is written under: decimal, padded to
+    ROW_KEY_WIDTH. Fixed width is the whole trick behind a snapshot whose keys
+    come out of ``sort_keys=True`` in row order; see the module docstring."""
+    return "%0*d" % (ROW_KEY_WIDTH, row)
+
+
 def serialize_rows(rows, context="card dump"):
-    """{row: value} -> on-disk form: decimal keys, fixed-width ``0x%08x``."""
-    return dict(("%d" % row, "0x%08x" % value)
+    """{row: value} -> on-disk form: fixed-width decimal keys, fixed-width
+    ``0x%08x`` values."""
+    return dict((row_key(row), "0x%08x" % value)
                 for row, value in sorted(normalize_rows(rows, context).items()))
 
 
@@ -151,10 +204,11 @@ def _check_sku(raw, context):
 def to_json_form(dump_dict, context="card dump"):
     """A dump held in memory -> the canonical JSON form written to disk.
 
-    Rows go out as fixed-width ``0x%08x`` strings, words/info as ``0x%x``;
-    every value is checked on the way. The result is JSON-canonical (all
-    keys are strings), which is what lets atomic_write_json verify the file
-    by re-parsing it and comparing against the object it just wrote.
+    Rows go out under :func:`row_key` (decimal, padded to the width of the
+    array) with fixed-width ``0x%08x`` values, words/info as ``0x%x``; every
+    value is checked on the way. The result is JSON-canonical (all keys are
+    strings), which is what lets atomic_write_json verify the file by
+    re-parsing it and comparing against the object it just wrote.
     """
     if not isinstance(dump_dict, dict):
         raise BadSnapshot("%s: not an object" % context)
@@ -228,6 +282,10 @@ def atomic_write_json(path, obj):
     Any failure is a BadSnapshot that also says the existing file is
     unchanged: for a burn snapshot, "the write did not happen" and "the
     snapshot is unusable" are the same answer -- do not plan, do not burn.
+
+    The read-back check compares parsed objects, not text, so it holds for any
+    key order the serializer picked; what :func:`row_key`'s canonical order
+    buys is a file a person can read top to bottom in row order.
     """
     try:
         text = json.dumps(obj, indent=2, sort_keys=True)
@@ -268,6 +326,11 @@ def update_rows(path, rows):
     rows the incoming readout overwrites with a different value -- the
     caller shows them, because a row that changed under us means the card
     was burnt since the snapshot or the wrong file was merged.
+
+    The file is rewritten through :func:`serialize_rows`, so whichever key
+    shape it held before (unpadded, ``0x``, a mix), it comes back padded and
+    in row order. Nothing else in it is touched: a snapshot's other fields go
+    out as they were read.
     """
     raw = _load_raw(path)
     _check_sku(raw, path)
