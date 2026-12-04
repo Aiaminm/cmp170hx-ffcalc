@@ -366,6 +366,68 @@ class TestBurnTool(unittest.TestCase):
         self.assertTrue(any("not a burn plan" in line for line in logs), logs)
         self.assertEqual(bar.programs, [])
 
+    def _armed_bar(self, rows=None):
+        bar = BurnBar(rows=rows if rows is not None else {290: 0x429004C1})
+        bar.reg[ffmacro.SBFE_SHADOW] = 0
+        bar.reg[ffmacro.WDATA_WR_SECURE] = 0
+        return bar
+
+    def test_incomplete_plan_refuses_before_any_card_access(self):
+        """The 2026-12-03 near-miss, guarded: a plan built from a snapshot that
+        could not be asked about the RECONFIG family simulated and verified with
+        rc=0 and was two rows short, because every offline check judges the records
+        that exist and a row that was never generated cannot be judged. `gen` writes
+        that gap into the file, and this is the gate that keeps such a file away from
+        the controller -- before CMD_SENSE, not after the offline pass."""
+        obj = json.loads(json.dumps(PLAN))
+        obj["incomplete"] = ["reconfig: the RECONFIG readout is not in this "
+                             "snapshot (tpc_reconfig_gpc0..7 never read)"]
+        bar = BurnBar(rows={290: 0x429004C1})
+        logs = []
+        rc = burntool.cmd_burn(bar.rd, bar.wr, self._plan(obj, "short.json"),
+                               self.dump_path, sleep=noop, clock=zero_clock,
+                               log=logs.append)
+        self.assertEqual(rc, 1, logs)
+        self.assertEqual(bar.programs, [])
+        self.assertEqual(bar.addr, 0, "not even a row address was written")
+        said = "\n".join(logs)
+        self.assertIn("REFUSED: the plan's own analysis says it is incomplete",
+                      said)
+        self.assertIn("never generated", said)
+
+    def test_allow_incomplete_burns_and_says_so(self):
+        """The exception is stated on the command line and repeated in the log: a
+        narrowed burn order the operator chose stays burnable, and the transcript of
+        an irreversible run records that it was on request."""
+        obj = json.loads(json.dumps(PLAN))
+        obj["incomplete"] = ["reconfig: FUSE_EN_SW_OVERRIDE is not in this snapshot"]
+        bar = self._armed_bar()
+        logs = []
+        rc = burntool.cmd_burn(bar.rd, bar.wr, self._plan(obj, "short-ok.json"),
+                               self.dump_path, sleep=noop, clock=zero_clock,
+                               log=logs.append, allow_incomplete=True)
+        self.assertEqual(rc, 0, logs)
+        self.assertEqual(bar.programs, [(315, 0x420004C1)])
+        self.assertTrue(any("NOTICE: burning an incomplete plan" in line
+                            for line in logs), logs)
+
+    def test_a_plan_with_no_gap_of_its_own_still_burns(self):
+        """`incomplete` empty means the analysis asked and found nothing missing, and
+        a plan written before the key existed carries none: neither may be read as a
+        gap, or every burn order on file becomes unburnable."""
+        for n, obj in enumerate((json.loads(json.dumps(PLAN)),
+                                 dict(json.loads(json.dumps(PLAN)),
+                                      incomplete=[]),
+                                 dict(json.loads(json.dumps(PLAN)),
+                                      incomplete=[""]))):
+            bar = self._armed_bar()
+            logs = []
+            rc = burntool.cmd_burn(bar.rd, bar.wr, self._plan(obj, "ok%d.json" % n),
+                                   self.dump_path, sleep=noop, clock=zero_clock,
+                                   log=logs.append)
+            self.assertEqual(rc, 0, (n, logs))
+            self.assertEqual(bar.programs, [(315, 0x420004C1)], n)
+
 
 class TestCaptureSnapshotEndToEnd(unittest.TestCase):
     """The whole fallback path over a capture-style snapshot -- the shape
@@ -404,8 +466,18 @@ class TestCaptureSnapshotEndToEnd(unittest.TestCase):
         bar = BurnBar(rows=dict(load_dump(card)["ff_rows"]))
         bar.reg[ffmacro.SBFE_SHADOW] = 0
         bar.reg[ffmacro.WDATA_WR_SECURE] = 0
+        # This sample was captured before the readout map grew, so `gen` could not
+        # ask about RECONFIG and said so in the file: the chain under test is about
+        # rows, and the gate itself is TestBurnTool's subject -- but walking it twice
+        # is cheap and records that the gate really is what stands between a snapshot
+        # this old and a burn.
+        self.assertEqual(burntool.cmd_burn(bar.rd, bar.wr, plan_path, card,
+                                           sleep=noop, clock=zero_clock,
+                                           log=lambda *_: None), 1)
+        self.assertEqual(bar.programs, [])
         rc = burntool.cmd_burn(bar.rd, bar.wr, plan_path, card, sleep=noop,
-                               clock=zero_clock, log=lambda *_: None)
+                               clock=zero_clock, log=lambda *_: None,
+                               allow_incomplete=True)
         self.assertEqual(rc, 0)
         self.assertEqual(bar.programs,
                          [(rec["row"], int(rec["record"], 0)) for rec in planned])

@@ -180,6 +180,23 @@ def _print_reconfig(rep, from_plan=False):
           "them behind an FF row (%d SMs)"
           % (counts["tpcs_clearable"] + counts["tpcs_rcfg_only"],
              counts["tpcs_clearable"], counts["sm_clearable"]))
+    if rc.get("override_armed"):
+        # Said first, because it changes how to read every line under it: the route
+        # is live, so a status word that leaves residue cannot say what disabled a
+        # TPC. Judging the family anyway is deliberate (the module docstring, and the
+        # both-sides-of-a-window measurement in docs/BURNING.md section 14).
+        print("  this snapshot has the override route armed "
+              "(FUSE_EN_SW_OVERRIDE=0x1): the state inside a burn window, and the "
+              "boot after a `burntool swiff`. The family is judged here all the "
+              "same: on this bench that bit is the only difference a window makes to "
+              "the words below (docs/BURNING.md section 14). A GPC whose status word "
+              "the equation does not close on is booked as fused-window insurance "
+              "rather than status evidence")
+    if counts.get("tpcs_fused_window"):
+        print("  %d TPC(s) of those rest on OPT_TPC_RECONFIG and the FF pool alone "
+              "(%d SMs): the record is derived from this card's own bytes, and they "
+              "are insurance, not a measured gain"
+              % (counts["tpcs_fused_window"], counts["sm_fused_window"]))
     if rc["sm_now"] is not None:
         print("  this card's TPC status words give %s SMs today, %s with the "
               "RECONFIG term gone: the +%s is this term, and the rest of the gap to "
@@ -204,6 +221,11 @@ def _print_reconfig(rep, from_plan=False):
                   if e["planned"] else
                   ("kept: " + e["reason"].split(": ", 1)[-1]
                    if e["reason"] else "nothing to clear"))))
+        if e["planned"] and e["fused_window"]:
+            # A planned record normally needs no comment; this one carries bits the
+            # status word cannot corroborate, and the `evidence:` tag alone would
+            # not say which TPCs or why.
+            print("      %s" % e["reason"])
     asked = rc.get("asked") or []
     for plan in rc["blocks"]:
         # A record a plan carries needs no disclaimer here: it is in the burn order,

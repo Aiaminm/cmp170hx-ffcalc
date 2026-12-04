@@ -13,8 +13,14 @@ the fourth term is where the gap comes from on every die this repo and the
 2026-12-03 external reading have examined. It is not a runtime invention either:
 it equals a byte of Chain 1, one byte per GPC (`optionmap.RECONFIG_BYTE0`), so an
 appended FF record clears it -- which is also why the value of that record has to
-be computed per card. The third term is not alive while FUSE_EN_SW_OVERRIDE
-(0x820040) reads 0, the state every snapshot here was taken in.
+be computed per card. The third term is alive only while FUSE_EN_SW_OVERRIDE
+(0x820040) reads 1: that is the state inside a burn window, and it stays set until
+the next cold boot after one. Measured on 2026-12-03 with the same die read on both
+sides of a window (docs/BURNING.md section 14), those two readings differed in that
+bit and in DSOV_STATUS alone -- every word this module decides with, including the
+eight STATUS words, was bit-identical. An armed override route therefore changes how
+firmly a bit is attributed, per GPC and in :func:`_classify`, and is not a reason to
+refuse the family: a refusal here costs a window, and a window is a physical cost.
 
 Why this is in the default plan and not only with `--a100`: the host-side unlocker
 writes the OVR words to 0xff, which cancels the whole family, and it does that only
@@ -34,7 +40,12 @@ this card's own readout, and only where that readout closes:
   pool holds then this card's RECONFIG does not come from the FF pool and no
   record reaches it (burning one would be a no-op that costs a row);
 * a bit has to appear in that GPC's TPC status word once DISABLE and DEFECTIVE
-  are taken out -- that is the hardware admitting it applies the disable;
+  are taken out -- that is the hardware admitting it applies the disable. With the
+  override route armed this witness is weaker, since the volatile term can disable
+  the same TPC and its content is not readable: a status word the rest of the
+  equation explains in full needs nothing from that term and keeps this grade, while
+  a word that leaves residue drops that GPC's bits to ``fused-window`` insurance
+  (still planned, named as what it is, never promised as a gain);
 * a bit the driver currently cancels (OVR set), or that sits on a GPC that is
   switched off, cannot be measured this boot: it is planned as insurance with the
   evidence level named, never promised as a gain;
@@ -136,14 +147,15 @@ def analyze(dump, blocks_by_chain=None):
                            "without it the CTRL_OPT term of the TPC status equation "
                            "cannot be excluded, so no RECONFIG bit can be attributed "
                            "-- re-capture and ask again")
+    # Whether the volatile third term is live is recorded, not acted on as a refusal:
+    # it decides how firmly each GPC's status word can be used (:func:`_classify`),
+    # and a snapshot taken with it set -- inside a burn window, or in the boot after a
+    # `burntool swiff` rehearsal -- is still a readout of the same four registers.
+    # Refusing the family here used to send the operator out of an open window and
+    # back through a power cycle, and one such plan then simulated and verified clean
+    # while short of the RECONFIG records it could not see (2026-12-03, and the
+    # measurement that settles it is in docs/BURNING.md section 14).
     rc["override_armed"] = bool(en)
-    if en:
-        return _unread(rc, "FUSE_EN_SW_OVERRIDE (0x820040) reads 0x%x, so the "
-                           "CTRL_OPT term is live and its content is not readable "
-                           "here: STATUS cannot be attributed to RECONFIG, and a row "
-                           "burnt in that state buys an unknown number of SMs. A "
-                           "burntool swiff run leaves this bit set until a cold boot, "
-                           "which is where a snapshot like this comes from" % en)
 
     gpc_off = ((words.get("gpc_disable") or 0) |
                (words.get("gpc_defective") or 0)) & 0xff
@@ -163,7 +175,7 @@ def analyze(dump, blocks_by_chain=None):
             e["ovr"], e["ovr_read"] = info[RECONFIG_OVR_KEYS[g]] & 0xff, True
         if _present(info.get(RECONFIG_LATCH_KEYS[g])):
             e["latch"], e["latch_read"] = info[RECONFIG_LATCH_KEYS[g]] & 0xff, True
-        _classify(e)
+        _classify(e, rc["override_armed"])
         rc["closes"] = rc["closes"] and e["closes"]
         if e["rcfg_only"]:
             rc["pool_holds_all"] = False
@@ -187,13 +199,22 @@ def _unread(rc, reason):
     return rc
 
 
-def _classify(e):
+def _classify(e, armed=False):
     """Sort one GPC's RECONFIG bits into what the card's readout can prove.
 
     ``judged`` is whether the hardware's answer is readable for this GPC at all: a
     GPC that is switched off reports whatever it likes in its TPC status word (0xff
     on two of our three dies), so its STATUS word neither confirms nor contradicts
     anything, and bits on it are booked as insurance rather than measured loss.
+
+    ``armed`` is FUSE_EN_SW_OVERRIDE: with it set, the volatile CTRL_OPT term of the
+    equation can be what disables a TPC and its content is not readable here, so a
+    status bit is no longer proof of what set it. That is decided per GPC from the
+    equation itself, because it is decidable -- a word the other three terms explain
+    in full needs nothing from the volatile one, and a word that leaves residue does
+    not say so. Bits of the second kind are still planned, at the ``fused-window``
+    grade and labelled as insurance; one GPC's residue says nothing about the other
+    seven, which is why the family is not refused wholesale.
 
     The register (0x820788) is the authority for what the fourth term *applies*;
     the Chain-1 byte decides which of those bits an FF record can actually reach.
@@ -224,10 +245,16 @@ def _classify(e):
         e["confirmed"] = e["contradicted"] = 0
         e["not_pool"] = live_reg & ~e["fused"] & 0xff
         e["latch_bits"] = e["unknown_bits"] = 0
+    #: Bits the two fused sources support and the status word cannot corroborate
+    #: this boot because the override route is armed and this word does not close.
+    e["fused_window"] = 0
+    if armed and e["judged"] and e["unknown_bits"]:
+        e["fused_window"], e["confirmed"] = e["confirmed"], 0
     e["off_gpc"] = 0 if e["judged"] else \
         (e["fused"] & ~e["dead_tpc"] & ~e["confirmed"] & ~e["masked"]) & 0xff
     e["clear"] = (0 if e["gpc_dead"] else
-                  (e["confirmed"] | e["masked"] | e["off_gpc"]) & 0xff)
+                  (e["confirmed"] | e["masked"] | e["off_gpc"]
+                   | e["fused_window"]) & 0xff)
     #: Bits this card justifies and one plan does not carry (`planned_view` fills
     #: this in; a whole-family view has nothing to drop).
     e["not_carried"] = 0
@@ -235,9 +262,7 @@ def _classify(e):
     e["target"] = e["ff"] & ~e["clear"] & 0xff
     e["planned"] = bool(e["clear"])
     e["closes"] = not e["unknown_bits"]
-    e["evidence"] = ("status" if e["confirmed"] else
-                     "ovr-off" if e["masked"] else
-                     "gpc-off" if e["off_gpc"] else None)
+    e["evidence"] = _grade(e)
     e["reason"] = _reason(e)
     # Whether this GPC's byte is worth a line in a report at all: an empty byte in
     # an eight-byte family is the normal case, and eight warnings where six say
@@ -245,6 +270,18 @@ def _classify(e):
     e["noteworthy"] = bool(e["ff"] or e["rcfg"] or e["contradicted"]
                            or e["unknown_bits"] or e["not_pool"]
                            or e["dead_tpc"])
+
+
+#: The evidence grades, strongest first. One GPC's clear mask carries every grade
+#: its bits are justified at, so a mixed byte names both (:func:`_grade`).
+GRADES = ("status", "ovr-off", "gpc-off", "fused-window")
+
+
+def _grade(e):
+    """The evidence name for one GPC's clear mask: its grades, strongest first."""
+    return " + ".join(name for name, mask in
+                      zip(GRADES, (e["confirmed"], e["masked"], e["off_gpc"],
+                                   e["fused_window"])) if mask) or None
 
 
 def _reason(e):
@@ -256,6 +293,15 @@ def _reason(e):
                     "only reachable once the GPC itself is opened -- the record is "
                     "insurance, not a measured gain"
                     % (e["key"], e["gpc"], popcount(e["clear"])))
+        if e["fused_window"]:
+            return ("%s: %s rest on the two fused sources alone -- OPT_TPC_RECONFIG "
+                    "and %s agree on them, and this snapshot has the override route "
+                    "armed (FUSE_EN_SW_OVERRIDE) while this GPC's status word "
+                    "disables TPC(s) none of the four terms explains, so the "
+                    "volatile term cannot be excluded as the reason it disables "
+                    "these ones; the record comes from this card's own bytes and is "
+                    "booked as insurance, not as a measured gain"
+                    % (e["key"], bit_names(e["fused_window"]), where))
         return ""
     if e["not_carried"]:
         # Only a narrowed view can say this: the card does justify these bits, the
@@ -340,6 +386,11 @@ def _block_plans(rc, blocks):
             "sm_confirmed": popcount(_layer(entries, "confirmed")) * SM_PER_TPC,
             "sm_insurance": popcount(_layer(entries, "masked") |
                                      _layer(entries, "off_gpc")) * SM_PER_TPC,
+            # Its own tally, not folded into `sm_insurance`: those SMs are hidden by
+            # a word this readout can see, these are unsupported by a word it cannot
+            # read while the override route is armed, and the plan note says so.
+            "sm_fused_window":
+                popcount(_layer(entries, "fused_window")) * SM_PER_TPC,
             "evidence": sorted(set(e["evidence"] for e in entries)),
         })
     return out
@@ -414,15 +465,14 @@ def planned_view(rc, cleared):
         # card's own fact, so it is kept as its own kind of news rather than
         # quietly reported as "nothing to clear".
         e["not_carried"] = e["clear"] & ~bits & 0xff
-        for name in ("confirmed", "masked", "off_gpc"):
+        for name in ("confirmed", "masked", "off_gpc", "fused_window"):
             e[name] &= bits
-        e["clear"] = (e["confirmed"] | e["masked"] | e["off_gpc"]) & 0xff
+        e["clear"] = (e["confirmed"] | e["masked"] | e["off_gpc"]
+                      | e["fused_window"]) & 0xff
         e["target"] = e["ff"] & ~e["clear"] & 0xff
         e["planned"] = bool(e["clear"])
         _tally(e)
-        e["evidence"] = ("status" if e["confirmed"] else
-                         "ovr-off" if e["masked"] else
-                         "gpc-off" if e["off_gpc"] else None)
+        e["evidence"] = _grade(e)
         e["reason"] = _reason(e)
         entries.append(e)
     view = dict(rc, gpc=entries,
@@ -447,16 +497,19 @@ def _count(entries):
                   for out, src in (("confirmed", "confirmed"),
                                    ("masked", "masked"),
                                    ("off_gpc", "off_gpc"),
+                                   ("fused_window", "fused_window"),
                                    ("contradicted", "contradicted"),
                                    ("latch", "latch_bits"),
                                    ("unknown", "unknown_bits"),
                                    ("rcfg_only", "rcfg_only"),
                                    ("ff_only", "ff_only")))
-    counts["tpcs_clearable"] = (counts["tpcs_confirmed"] +
-                                counts["tpcs_masked"] + counts["tpcs_off_gpc"])
+    counts["tpcs_clearable"] = (counts["tpcs_confirmed"] + counts["tpcs_masked"] +
+                                counts["tpcs_off_gpc"] +
+                                counts["tpcs_fused_window"])
     counts["sm_clearable"] = counts["tpcs_clearable"] * SM_PER_TPC
     counts["sm_lost_now"] = counts["tpcs_confirmed"] * SM_PER_TPC
     counts["sm_masked"] = counts["tpcs_masked"] * SM_PER_TPC
+    counts["sm_fused_window"] = counts["tpcs_fused_window"] * SM_PER_TPC
     counts["sm_runtime"] = (counts["tpcs_latch"] +
                             counts["tpcs_unknown"]) * SM_PER_TPC
     return counts
@@ -504,7 +557,11 @@ def plan_notes(rc, keys):
                 % plan["sm_confirmed"] if plan["sm_confirmed"] else "",
                 "%d SM(s) more from the boot SM_RECONFIG_OVR stops being written "
                 "(0xff on this GPC today, which is the only thing hiding them)"
-                % plan["sm_insurance"] if plan["sm_insurance"] else "") if part))
+                % plan["sm_insurance"] if plan["sm_insurance"] else "",
+                "%d SM(s) whose status word cannot be attributed to a term while "
+                "the override route is armed, planned on OPT_TPC_RECONFIG and the "
+                "FF pool alone"
+                % plan["sm_fused_window"] if plan["sm_fused_window"] else "") if part))
         out.append(
             "%s: chain1 blk%d 0x%04x -> 0x%04x clears the fused RECONFIG disable of "
             "%s (0x%04x of this block). Evidence: %s. What that is worth: "
@@ -514,7 +571,7 @@ def plan_notes(rc, keys):
             "are what keeps the SM count at the fuse ceiling after that"
             % ("/".join(named), plan["block"], plan["old"], plan["new"],
                plan["tpcs"], plan["mask"],
-               " and ".join(_EVIDENCE[name] for name in plan["evidence"]), paid))
+               evidence_text(plan["evidence"]), paid))
         if plan["residual"]:
             # Every kept bit has a reason, and the two reasons are different news:
             # "nobody can explain this" versus "this plan was told to leave it".
@@ -543,7 +600,24 @@ _EVIDENCE = {
                 "invisible today only because SM_RECONFIG_OVR is 0xff this boot"),
     "gpc-off": ("OPT_TPC_RECONFIG agrees with the FF pool, on a GPC that is "
                 "switched off today so its status word says nothing either way"),
+    "fused-window": ("OPT_TPC_RECONFIG agrees with the FF pool; this snapshot was "
+                     "taken with FUSE_EN_SW_OVERRIDE set, and this GPC's "
+                     "STATUS_OPT_TPC word disables TPC(s) none of the four terms "
+                     "explains, so the volatile CTRL_OPT term cannot be excluded as "
+                     "the reason it disables the planned ones"),
 }
+
+
+def evidence_text(evidence):
+    """How to say a set of evidence grades in prose, every grade on its own.
+
+    Takes one grade (a GPC entry's ``evidence``), several as a list (a block's), or
+    the compound string one GPC gets when its bits are justified at two grades. An
+    unknown grade is a bug rather than a formatting problem, so it raises.
+    """
+    if isinstance(evidence, str):
+        evidence = evidence.split(" + ") if evidence else []
+    return " and ".join(_EVIDENCE[name] for name in evidence if name)
 
 
 def sm_summary(rc, gpc_off_now, gpc_off_after=None):

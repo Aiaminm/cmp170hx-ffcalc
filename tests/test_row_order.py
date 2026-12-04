@@ -530,7 +530,12 @@ class TestWholeChainOnOneSnapshot(OrderAssertions):
         logs = []
         rc = burntool.cmd_burn(bar.rd, bar.wr, self.plan, self.card,
                                rows=snapshot.row_key(first["row"]), sleep=noop,
-                               clock=zero_clock, log=logs.append)
+                               clock=zero_clock, log=logs.append,
+                               # This snapshot predates the RECONFIG readout, which
+                               # is on its own a reason to refuse the burn (see
+                               # `test_burntool_checks_the_plan_against_it_offline`);
+                               # here the question is only how `--rows` parses.
+                               allow_incomplete=True)
         self.assertEqual(rc, 0, logs)
         self.assertEqual(bar.programs,
                          [(first["row"], int(first["record"], 0))], logs)
@@ -563,13 +568,21 @@ class TestWholeChainOnOneSnapshot(OrderAssertions):
 
     def test_burntool_checks_the_plan_against_it_offline(self):
         """burntool walks the snapshot by row number, so what padding changed
-        is the file's spelling, not what burntool refuses or allows."""
+        is the file's spelling, not what burntool refuses or allows.
+
+        `allow_incomplete` is about the snapshot, not this test: the plan comes from
+        the blog sample, captured before the readout map grew and so with no RECONFIG
+        words at all, and burntool refuses to burn such a plan for that reason alone
+        (the refusal is `test_incomplete_plan_refuses_before_any_card_access`'s own
+        subject). What is checked here is that the row grammar did not change it.
+        """
         bar = BurnBar(rows=dict(load_dump(self.card)["ff_rows"]))
         bar.reg[ffmacro.SBFE_SHADOW] = 0
         bar.reg[ffmacro.WDATA_WR_SECURE] = 0
         logs = []
         rc = burntool.cmd_burn(bar.rd, bar.wr, self.plan, self.card, sleep=noop,
-                               clock=zero_clock, log=logs.append)
+                               clock=zero_clock, log=logs.append,
+                               allow_incomplete=True)
         self.assertEqual(rc, 0, logs)
         with open(self.plan) as f:
             planned = json.load(f)["burn"]

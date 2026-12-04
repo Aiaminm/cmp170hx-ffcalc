@@ -6,11 +6,15 @@
         --dump cards/<uuid>.json --bdf 0000:05:00.0 [--rows 315] [--yes]
 
 burn refuses to touch the card unless:
-  1. simulate() on the plan against the card dump is error-free (row
+  1. the plan does not report a gap in itself: `gen` writes `incomplete` into the
+     file for any field family the snapshot could not be asked about, and the
+     offline checks below cannot see records that were never generated
+     (--allow-incomplete says the gap is intended);
+  2. simulate() on the plan against the card dump is error-free (row
      occupancy, old values, re-encode, FF range all check out);
-  2. the fuse controller sits in the write window (idle, FUSEDEBUG=0,
+  3. the fuse controller sits in the write window (idle, FUSEDEBUG=0,
      CRC=0x55, EFP=1, DSOV=0) -- checked again after CMD_SENSE;
-  3. every target row still reads blank (0x00000000) at burn time -- or
+  4. every target row still reads blank (0x00000000) at burn time -- or
      already holds exactly its planned record (interrupted run: that row is
      skipped, re-running the same plan is safe).
 Before the first write the plan's own warnings are echoed, and the YES prompt
@@ -83,11 +87,29 @@ def _identity_rows(plan):
 
 
 def cmd_burn(rd, wr, plan_path, dump_path, rows=None, log=print,
-             sleep=None, clock=None, force=False, confirm=None):
+             sleep=None, clock=None, force=False, confirm=None,
+             allow_incomplete=False):
     loaded = _load_pair(plan_path, dump_path, log)
     if loaded is None:
         return 1
     plan, dump = loaded
+    # A plan can be internally consistent and still not be the whole burn: the
+    # records a family would have produced are absent whenever the snapshot could
+    # not be asked about it, and every offline check below only judges what is
+    # here. `gen` writes that gap into the file as `incomplete` for exactly this
+    # moment, where the only cheap fix left is a re-capture and a new plan.
+    gaps = [g for g in (plan.get("incomplete") or ()) if g]
+    if gaps and not allow_incomplete:
+        log("REFUSED: the plan's own analysis says it is incomplete (%s). sim and "
+            "verify check the records that are here; they cannot see rows that were "
+            "never generated, so a clean verification is not evidence that this burn "
+            "order is whole. Re-capture the snapshot and regenerate; burn it as it "
+            "stands only with --allow-incomplete, which says the gap is intended"
+            % "; ".join(gaps))
+        return 1
+    if gaps:
+        log("NOTICE: burning an incomplete plan as requested (--allow-incomplete): "
+            "%s" % "; ".join(gaps))
     # The plan is the only place the cost of each record was written down, so
     # read it back out here: whoever holds a live card and a `YES` prompt is
     # exactly where "this row also changes what the card is" belongs.
@@ -278,6 +300,10 @@ def main(argv=None):
     bp.add_argument("--force", action="store_true",
                     help="skip live-snapshot re-match (NOT recommended)")
     bp.add_argument("--yes", action="store_true")
+    bp.add_argument("--allow-incomplete", action="store_true",
+                    help="burn a plan whose own analysis reports a family it could "
+                         "not check (`incomplete` in the plan file); the default is "
+                         "to refuse and send the snapshot back to be re-captured")
     sw = sub.add_parser("swiff", help="apply a plan as volatile IFF fuses")
     sw.add_argument("plan")
     sw.add_argument("--dump", help="card snapshot, to skip occupied window rows")
@@ -308,7 +334,8 @@ def main(argv=None):
         return cmd_swiff(r, w, args.plan, dump_path=args.dump, rows=args.rows,
                          confirm=None if args.yes else confirm)
     return cmd_burn(r, w, args.plan, args.dump, rows=args.rows,
-                    force=args.force, confirm=None if args.yes else confirm)
+                    force=args.force, confirm=None if args.yes else confirm,
+                    allow_incomplete=args.allow_incomplete)
 
 
 if __name__ == "__main__":

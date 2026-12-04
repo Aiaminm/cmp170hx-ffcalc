@@ -199,14 +199,17 @@ class RefusesWhatTheCardDoesNotSupport(unittest.TestCase):
         self.assertFalse(entry["ovr_read"])
         self.assertIsNone(entry["ovr"])
 
-    def test_the_override_route_being_live_refuses_attribution(self):
-        """With FUSE_EN_SW_OVERRIDE set (the state a burntool swiff leaves behind)
-        the CTRL_OPT term is live and unreadable, so STATUS cannot be attributed to
-        RECONFIG at all and no row is planned in that state."""
-        rc = rc_of(card({26: 0x0101}, {3: 1, 4: 1}, en_sw_override=1))
+    def test_a_snapshot_that_cannot_say_whether_the_route_is_live_refuses(self):
+        """FUSE_EN_SW_OVERRIDE is not a formality: with that word absent there is no
+        way to tell whether the volatile third term of the equation is live at all,
+        and nothing can be attributed. Finding the bit SET is the different case, and
+        it is judged rather than refused (``JudgedInsideABurnWindow``)."""
+        dump = card({26: 0x0101}, {3: 1, 4: 1})
+        del dump["info"]["en_sw_override"]
+        rc = rc_of(dump)
         self.assertFalse(rc["read"])
+        self.assertIn("0x820040", rc["reason"])
         self.assertIn("CTRL_OPT", rc["reason"])
-        self.assertIn("cold boot", rc["reason"])
 
     def test_a_disable_the_pool_does_not_own_is_not_burnt(self):
         """If 0x820788 bites where the FF pool holds 0, that RECONFIG did not come
@@ -267,6 +270,135 @@ class RefusesWhatTheCardDoesNotSupport(unittest.TestCase):
         self.assertEqual(entry["unknown_bits"], 0)
         self.assertTrue(rc["closes"])
         self.assertEqual(rc["counts"]["sm_runtime"], 2)
+
+
+class JudgedInsideABurnWindow(unittest.TestCase):
+    """The readout of a card sitting in a burn window (and of the boot after a
+    `burntool swiff`, which leaves FUSE_EN_SW_OVERRIDE set until a cold boot).
+
+    This state used to refuse the whole family: the volatile term of the TPC status
+    equation was live and its content unreadable, so the reasoning went, STATUS
+    could not be attributed to RECONFIG. Measured on 2026-12-03 with one die read on
+    both sides of a window, the two readings differed in that one bit and in
+    DSOV_STATUS alone; every word used here, the eight STATUS words included, was
+    bit-identical (docs/BURNING.md section 14). The refusal therefore bought nothing
+    and cost a window -- the physical round trip out of it and back -- and the plan
+    made in the meantime verified clean while short of the RECONFIG rows it could
+    not see. What the armed route does change is how firmly a bit is attributed, and
+    that is decided per GPC from the equation itself.
+    """
+
+    #: The card of ``one_pair_in_one_block_is_one_record``, in a burn window.
+    ARMED = staticmethod(lambda: card({26: 0x0101}, {3: 1, 4: 1},
+                                       en_sw_override=1))
+
+    def test_a_window_does_not_stop_the_family_being_judged(self):
+        """The same card planned inside and outside a window: the same records, the
+        same values, and a plan that does not report itself incomplete."""
+        calm = card({26: 0x0101}, {3: 1, 4: 1})
+        armed = self.ARMED()
+        rc = rc_of(armed)
+        self.assertTrue(rc["read"], rc["reason"])
+        self.assertTrue(rc["override_armed"])
+        self.assertTrue(rc["closes"], "this card's words close without the term")
+        self.assertEqual(rc["counts"]["tpcs_confirmed"], 2)
+        self.assertEqual(rc["counts"]["tpcs_fused_window"], 0)
+        self.assertEqual(records(plan(armed, a100=True)),
+                         records(plan(calm, a100=True)))
+        self.assertEqual(plan(armed, a100=True)["incomplete"], [])
+
+    def test_a_word_that_does_not_close_downgrades_one_gpc_not_the_family(self):
+        """One GPC whose status word disables a TPC none of the four terms explains
+        says something else is disabling TPCs in that word, and while the route is
+        armed that something could be the volatile term: this GPC's bits lose the
+        status corroboration and are booked as insurance. Its neighbour, whose word
+        the rest of the equation explains in full, keeps status evidence, and both
+        records are still planned: the two fused sources are what a window leaves
+        untouched, and they are the authority for the term."""
+        rc = rc_of(card({26: 0x0101}, {3: 1, 4: 1}, en_sw_override=1,
+                        tpc_status={3: 0x03}))
+        self.assertTrue(rc["read"], rc["reason"])
+        self.assertFalse(rc["closes"])
+        self.assertTrue(rc["sm_partial"])
+        by_gpc = dict((e["gpc"], e) for e in rc["gpc"])
+        self.assertEqual((by_gpc[3]["confirmed"], by_gpc[3]["fused_window"]),
+                         (0, 0x01))
+        self.assertEqual(by_gpc[3]["evidence"], "fused-window")
+        self.assertTrue(by_gpc[3]["planned"], "insurance, not a refusal")
+        self.assertEqual((by_gpc[4]["confirmed"], by_gpc[4]["fused_window"]),
+                         (0x01, 0))
+        self.assertEqual(by_gpc[4]["evidence"], "status")
+        self.assertEqual(rc["counts"]["tpcs_confirmed"], 1)
+        self.assertEqual(rc["counts"]["tpcs_fused_window"], 1)
+        self.assertEqual(rc["counts"]["sm_lost_now"], 2)
+        self.assertEqual(rc["counts"]["sm_fused_window"], 2)
+        blk = rc["blocks"][0]
+        self.assertEqual((blk["mask"], blk["record"]), (0x0101, "0x00000681"))
+        self.assertEqual(sorted(blk["evidence"]), ["fused-window", "status"])
+        self.assertEqual((blk["sm_confirmed"], blk["sm_fused_window"]), (2, 2))
+
+    def test_the_downgrade_is_said_in_the_plan(self):
+        """A burn order that rests on the two fused sources alone has to say so on
+        the line the operator reads before answering YES, in words that name the
+        state it was measured in."""
+        said = " ".join(plan(card({26: 0x0101}, {3: 1, 4: 1}, en_sw_override=1,
+                                  tpc_status={3: 0x03}),
+                             a100=True)["warnings"])
+        self.assertIn("FUSE_EN_SW_OVERRIDE set", said)
+        self.assertIn("the FF pool alone", said)
+
+    def test_the_armed_readout_still_checks_a_copied_record(self):
+        """Grading the evidence does not switch the anti-copying check off: the plan
+        verifies against its own card, and a record that clears one bit more than the
+        two fused sources name is refused, armed or not."""
+        armed = self.ARMED()
+        obj = plan(armed, a100=True)
+        self.assertEqual(simulate(armed, obj)["errors"], [])
+        copied = copy.deepcopy(obj)
+        for rec in copied["burn"]:
+            if rec["block"] == 26:
+                rec["new"] = "0x00fd"
+                rec["record"] = "0x%08x" % ffrecord.encode(1, 26, 0x00fd)
+        errors = simulate(armed, copied)["errors"]
+        self.assertTrue(any("is not a fused RECONFIG TPC disable on this card"
+                            in e for e in errors), errors)
+
+
+class APlanThatCouldNotAskSaysSo(unittest.TestCase):
+    """The half of the fix that is not about the window.
+
+    A plan missing a family of records is invisible to every offline check: `sim`
+    and `verify` judge the records that exist, and rows that were never generated are
+    not wrong. On 2026-12-03 a nine-record plan built from a snapshot the RECONFIG
+    readout had refused simulated and verified with rc=0 and came within one `YES` of
+    being burnt, two rows short of what the same card's own readout justified. So the
+    gap is written into the plan file, and `burntool burn` refuses to execute it."""
+
+    def test_a_snapshot_without_the_readout_marks_the_plan(self):
+        obj = plan(load_dump(SAMPLE))
+        self.assertEqual([gap.split(":")[0] for gap in obj["incomplete"]],
+                         ["reconfig"])
+        said = " ".join(obj["warnings"])
+        self.assertIn("INCOMPLETE", said)
+        self.assertIn("--allow-incomplete", said)
+        self.assertIn("cannot see ones that were never generated", said)
+
+    def test_declining_the_family_is_a_decision_not_a_gap(self):
+        """`--skip tpc_reconfig` and a narrowed `--only` are the operator choosing a
+        scope, and they already have their own warning; reading them as an incomplete
+        readout would make the burn gate refuse every deliberately narrowed plan."""
+        for obj in (plan(load_dump(SAMPLE), skip=list(RECONFIG_KEYS)),
+                    plan(load_dump(SAMPLE), only=["fbp_disable"])):
+            self.assertEqual(obj["incomplete"], [])
+            self.assertNotIn("INCOMPLETE", " ".join(obj["warnings"]))
+
+    def test_a_card_with_nothing_to_clear_is_not_marked(self):
+        """Read and empty is a complete answer, not a missing one: a card whose
+        RECONFIG bytes are already clear gets a plan with no RECONFIG record and no
+        incompleteness claim."""
+        obj = plan(card({26: 0x0000}, {3: 0}), skip=["rate_select"])
+        self.assertEqual(obj["incomplete"], [])
+        self.assertEqual(records(obj), [])
 
 
 class CarriedThroughAPlan(unittest.TestCase):

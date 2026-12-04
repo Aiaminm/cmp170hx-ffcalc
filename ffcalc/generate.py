@@ -216,6 +216,13 @@ RECONFIG_ID_WARNING = (
 
 def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
          allow_hard_floor=False):
+    """The burn order for one snapshot: records, targets, analysis, warnings.
+
+    This dict is what `gen` writes and `burntool burn` reads, so everything the
+    decision needs is inside it: the RECONFIG view narrowed to these records, the
+    row cost of each one, and `incomplete` -- the families this snapshot could not
+    be asked about, which no offline check of the records that ARE here can show.
+    """
     # Without a complete FF-row snapshot we cannot know which rows are
     # occupied or what the current block values are; refuse rather than
     # append records onto already-burnt rows.
@@ -611,6 +618,28 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
         warnings.append(msg)
     analysis_reconfig = (reconfig_rc if reconfig_in_plan else reconfig_full)
 
+    # A plan whose own analysis could not look at a whole family is a candidate for
+    # re-capturing, not a burn order -- and nothing downstream would say so. `sim`
+    # re-checks the records that exist; records that were never generated are not
+    # wrong, so a plan missing the RECONFIG rows simulated and verified with rc=0 on
+    # 2026-12-03 and came within one `YES` of being burnt that way. The marker is
+    # written into the plan file, where :func:`ffcalc.burntool.cmd_burn` refuses it
+    # unless `--allow-incomplete` says the gap is deliberate.
+    #
+    # What counts is the tool being unable to look, not the operator declining to
+    # ask: `--skip tpc_reconfig` or a narrowed `--only` leaves `reconfig_keys` empty
+    # and is a decision with its own warning above, not an incomplete readout.
+    incomplete = []
+    if reconfig_keys and not reconfig_full["read"]:
+        incomplete.append("reconfig: %s" % reconfig_full["reason"])
+        warnings.append(
+            "INCOMPLETE: this plan carries no RECONFIG record because the readout "
+            "refused -- %s. `sim` and `verify` check the records that are here and "
+            "cannot see ones that were never generated, so do not read a clean "
+            "verification as a complete plan: re-capture the snapshot and "
+            "regenerate, or say the gap is intended with `burntool burn "
+            "--allow-incomplete`" % reconfig_full["reason"])
+
     return {
         "sku": dump["sku"],
         "source": dump["source"],
@@ -646,4 +675,8 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
             "hard": rep["hard"],
         },
         "warnings": warnings,
+        # A statement about what this burn order does NOT contain because the
+        # snapshot could not be asked, so that a clean `sim` of a short plan cannot
+        # be mistaken for a complete one (see the note above where it is filled).
+        "incomplete": incomplete,
     }
